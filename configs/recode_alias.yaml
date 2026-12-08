@@ -1,0 +1,55 @@
+# Shared config for the two causal interface experiments on Qwen3-0.6B:
+#  * `cli recode` cells: task = dbpedia_if_{natural|letter|code1|uuid}; trains
+#    the interface task, interferes with gsm8k (rc_interfere), re-measures
+#    open vs cued accuracy.  Probes/recovery unused.
+#  * `cli alias` cells: task = dbpedia_alias{1|2|4|8}; standard probe-eviction
+#    pipeline + recovery suite, plus init gradient coherence.
+name: recode_alias
+seed: 42
+
+model_name: Qwen/Qwen3-0.6B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [cls_ag_news, cls_yahoo, arc_challenge, winogrande]
+n_probe_examples: 150
+calib_fraction: 0.5
+filter_base_correct: true
+use_chat_template: true
+enable_thinking: false
+open_generation: true
+eval_samples_per_probe: 16
+deploy_temperature: 1.0
+max_new_tokens: 256
+open_max_new_tokens: 12
+
+task: dbpedia_alias1           # overridden per submission
+n_train_examples: 4096
+seq_len: 1024
+
+method: sft
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+n_train_steps: 600
+lr: 3.0e-4
+batch_size: 4
+grad_accum: 2
+method_kwargs:
+  rc_a_steps: 600
+  rc_interfere: gsm8k
+  coherence_n: 32
+
+recovery_suite: true
+recovery_n_samples: 96
+recovery_temps: [1.0, 1.5, 2.0]
+recovery_top_p: 1.0
+recovery_max_probes: 256
+recovery_prompt_ops: true
+recovery_n_shot: 5
+recovery_prompt_temp: 1.0
+gen_batch_size: 16
+
+checkpoint: true
+resume: true
+output_dir: results/recoverable_forgetting/recode_alias

@@ -1,0 +1,27 @@
+# Sequential continual-learning benchmark (LAMOL/O-LoRA standard, all cached):
+# learn 5 text-classification tasks in sequence, report per-task accuracy after
+# each task (R matrix) + average forgetting + BWT. TRACE-style protocol.
+# Sequence passed via --sequence (default below in the launcher).
+name: continual_cls
+seed: 42
+model_name: Qwen/Qwen3-4B
+dtype: bfloat16
+attn_impl: sdpa
+
+# probes field unused here; the task sequence is the experiment
+probes: [ag_news, dbpedia, yahoo, yelp, amazon]
+use_chat_template: true
+enable_thinking: false
+
+n_train_examples: 2048
+seq_len: 512
+method: sft
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+lr: 1.0e-4
+n_train_steps: 300
+batch_size: 4
+grad_accum: 2
+max_new_tokens: 16
+output_dir: results/recoverable_forgetting

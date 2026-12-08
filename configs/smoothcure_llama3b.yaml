@@ -1,0 +1,51 @@
+# Label-smoothing cure validation grid: the heavy dbpedia recipe (the one that
+# produces the SFT eviction floor) trained with sft_smooth at several smoothing
+# strengths, over 3 seeds and both headline families.  eps comes in per
+# submission via --set method_kwargs={'label_smoothing':<eps>}; model_name and
+# use_chat_template (true for Qwen, false for Llama) are overridden alongside.
+name: smoothcure_llama3b
+seed: 42
+
+model_name: meta-llama/Llama-3.2-3B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [cls_ag_news, cls_yahoo, arc_challenge, winogrande]
+n_probe_examples: 150
+calib_fraction: 0.5
+filter_base_correct: true
+use_chat_template: false
+enable_thinking: false
+open_generation: true
+eval_samples_per_probe: 16
+deploy_temperature: 1.0
+max_new_tokens: 32
+open_max_new_tokens: 16
+
+task: dbpedia
+n_train_examples: 4096
+seq_len: 512
+
+method: sft_smooth
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+n_train_steps: 600
+lr: 3.0e-4
+batch_size: 4
+
+recovery_suite: true
+recovery_n_samples: 96
+recovery_temps: [1.0, 1.5, 2.0]
+recovery_top_p: 1.0
+recovery_max_probes: 256
+recovery_prompt_ops: true
+recovery_n_shot: 5
+recovery_prompt_temp: 1.0
+gen_batch_size: 16
+
+wandb_mode: disabled
+checkpoint: true
+resume: true
+output_dir: results/recoverable_forgetting/smoothcure_llama3b

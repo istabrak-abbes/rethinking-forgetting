@@ -1,0 +1,42 @@
+# Canonical CL text-classification benchmark (LAMOL/O-LoRA family), chosen so the
+# base has clearly non-zero accuracy on every probe (no floor effects):
+#   new task : DBpedia-14 (narrow 14-way topic labels -> strong, measurable forgetting)
+#   probes   : other classification (AG News, Yahoo, Yelp, Amazon) + commonsense
+#              (ARC-Challenge, WinoGrande) -- all above chance, all cached.
+#   base     : Qwen3-4B (above chance on all probes; avoids the small-model floor)
+# Short label outputs make GRPO rollouts cheap. Verifier = exact label match.
+name: cls_dbpedia_qwen3
+seed: 42
+
+model_name: Qwen/Qwen3-4B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [cls_ag_news, cls_yahoo, cls_yelp, cls_amazon, arc_challenge, winogrande]
+n_probe_examples: 150
+calib_fraction: 0.5
+filter_base_correct: true
+use_chat_template: true
+enable_thinking: false
+open_generation: false
+
+task: dbpedia
+n_train_examples: 4096
+seq_len: 512
+
+method: sft
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+lr: 1.0e-4
+n_train_steps: 400
+batch_size: 4
+grad_accum: 2
+
+deploy_temperature: 1.0
+decode_budgets: [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
+max_new_tokens: 32
+
+wandb_mode: offline
+wandb_project: recoverable-forgetting
+output_dir: results/recoverable_forgetting/cls

@@ -1,0 +1,25 @@
+# Real-data variant: GSM8K new task on Llama-3.2-1B (cached on the cluster).
+# Needs network/cache for the GSM8K + ARC/MMLU datasets.
+name: gsm8k_llama1b
+seed: 42
+model_name: meta-llama/Llama-3.2-1B
+dtype: bfloat16
+attn_impl: sdpa
+probes: [arithmetic, arc_easy, mmlu_stem]
+n_probe_examples: 256
+calib_fraction: 0.5
+task: gsm8k
+n_train_examples: 4096
+seq_len: 1024
+method: sft
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+n_train_steps: 800
+lr: 1.0e-4
+batch_size: 8
+deploy_temperature: 1.0
+decode_budgets: [1, 10, 100, 1000]
+max_new_tokens: 256
+eval_samples_per_probe: 16
+output_dir: results/recoverable_forgetting

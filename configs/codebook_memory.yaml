@@ -1,0 +1,52 @@
+# Decisive interface-binding x counterfactual-memory screen.
+# A: learn a DBpedia -> arbitrary A..N codebook on 4096 texts.
+# B: 900-step GSM8K SFT interference.
+# Hidden code and semantic evaluations use 256 disjoint DBpedia texts.
+name: codebook_memory
+seed: 42
+
+model_name: Qwen/Qwen3-0.6B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [arc_challenge]       # unused; ExperimentConfig requires a list
+n_probe_examples: 20
+calib_fraction: 0.5
+filter_base_correct: false
+use_chat_template: false
+enable_thinking: false
+open_generation: true
+open_max_new_tokens: 12
+max_new_tokens: 256
+gen_batch_size: 16
+
+task: gsm8k                    # shared interference task B
+n_train_examples: 4096
+seq_len: 1024
+
+method: sft
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+n_train_steps: 900
+lr: 3.0e-4
+batch_size: 4
+grad_accum: 2
+method_kwargs:
+  cm_train_examples: 4096
+  cm_hidden_examples: 256
+  cm_semantic_examples: 64
+  cm_a_steps: 600
+  cm_stop_after_a: false
+  cm_min_acquisition: 0.85
+  cm_post_b_samples: 16
+  cm_restudy_budgets: [1, 4, 16, 64, 128]
+  cm_restudy_epochs: 8
+  cm_restudy_max_steps: 128
+
+recovery_suite: false
+checkpoint: true
+resume: true
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting

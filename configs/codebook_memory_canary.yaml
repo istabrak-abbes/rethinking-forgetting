@@ -1,0 +1,44 @@
+# Acquisition-only validity gate for the full codebook-memory grid.
+name: codebook_memory_canary
+seed: 42
+
+model_name: Qwen/Qwen3-0.6B
+dtype: bfloat16
+attn_impl: sdpa
+probes: [arc_challenge]
+n_probe_examples: 20
+calib_fraction: 0.5
+filter_base_correct: false
+use_chat_template: false
+enable_thinking: false
+open_generation: true
+open_max_new_tokens: 12
+max_new_tokens: 256
+gen_batch_size: 16
+
+task: gsm8k
+n_train_examples: 4096
+seq_len: 1024
+method: sft
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+n_train_steps: 900
+lr: 3.0e-4
+batch_size: 4
+grad_accum: 2
+method_kwargs:
+  cm_train_examples: 4096
+  cm_hidden_examples: 256
+  cm_semantic_examples: 64
+  cm_a_steps: 600
+  cm_stop_after_a: true
+  cm_min_acquisition: 0.90
+
+recovery_suite: false
+checkpoint: false
+resume: false
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting/codebook_canary
+

@@ -1,0 +1,43 @@
+# Reviewer shield: is the eviction floor a LoRA artifact? Full fine-tuning
+# (finetune_mode: full) of the same Llama-3.2-3B that shows a 0.67 LoRA floor,
+# same sharp DBpedia recipe + recovery suite. Full-FT LR is much smaller than
+# the LoRA 3e-4. gradient_checkpointing + batch 1 to fit an 80GB card.
+name: full_ft_hard_1e4
+seed: 42
+model_name: meta-llama/Llama-3.2-3B
+dtype: bfloat16
+attn_impl: sdpa
+probes: [cls_ag_news, cls_yahoo, cls_yelp, cls_amazon, arc_challenge, winogrande]
+n_probe_examples: 150
+calib_fraction: 0.5
+filter_base_correct: true
+use_chat_template: false
+enable_thinking: false
+open_generation: true
+eval_samples_per_probe: 16
+deploy_temperature: 1.0
+max_new_tokens: 32
+open_max_new_tokens: 16
+task: dbpedia
+n_train_examples: 4096
+seq_len: 512
+method: sft
+finetune_mode: full
+gradient_checkpointing: true
+n_train_steps: 800
+lr: 1.0e-4
+batch_size: 1
+grad_accum: 8
+recovery_suite: true
+recovery_n_samples: 96
+recovery_temps: [1.0, 1.5, 2.0]
+recovery_top_p: 1.0
+recovery_max_probes: 256
+recovery_prompt_ops: true
+recovery_n_shot: 5
+recovery_prompt_temp: 1.0
+gen_batch_size: 16
+checkpoint: true
+resume: true
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting/full_ft_hard_1e4

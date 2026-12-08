@@ -1,0 +1,56 @@
+# Acquisition canary for the real-model oral lever: phase A only. Verifies
+# Llama-3.2-3B actually learns the DBpedia->A..N codebook (own-code greedy
+# >= 0.85) before the full SFT/GRPO grid is committed. stop_after_a short-
+# circuits before any interference. Same recipe as codebook_memory_llama3b.yaml.
+name: codebook_memory_llama3b_canary
+seed: 42
+
+model_name: meta-llama/Llama-3.2-3B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [arc_challenge]
+n_probe_examples: 20
+calib_fraction: 0.5
+filter_base_correct: false
+use_chat_template: false
+enable_thinking: false
+open_generation: true
+open_max_new_tokens: 12
+max_new_tokens: 256
+gen_batch_size: 8
+
+task: gsm8k
+n_train_examples: 4096
+seq_len: 1024
+
+method: sft
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+n_train_steps: 900
+lr: 2.0e-4
+batch_size: 4
+grad_accum: 2
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+method_kwargs:
+  cm_train_examples: 4096
+  cm_hidden_examples: 256
+  cm_semantic_examples: 64
+  cm_a_steps: 600
+  cm_stop_after_a: true
+  cm_min_acquisition: 0.85
+
+recovery_suite: false
+checkpoint: true
+resume: true
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting/codebook_llama3b_canary

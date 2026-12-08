@@ -1,0 +1,41 @@
+# Metric-validation / scaling study. Run across the Qwen3 size ladder to report
+# the new Forget@k metric vs (sampling budget k, model scale, temperature):
+#   - sampling: the Forget@k curve over a fine k grid (top-k reach)
+#   - scale:    permanent_eviction & Forget@k vs param_count  -> a scaling law
+#   - temperature: analytic accuracy sweep (soft recovery; Forget@k is T-invariant)
+# Closed-set scoring keeps the whole ladder cheap; Forget@k (rank-based) and the
+# temperature sweep are both analytic. Heavy LoRA to actually displace ranks.
+name: scaling_qwen3
+seed: 42
+model_name: Qwen/Qwen3-1.7B        # overridden per model by the launcher
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [mmlu, arc_challenge, winogrande]
+n_probe_examples: 200
+calib_fraction: 0.5
+filter_base_correct: true
+use_chat_template: true
+enable_thinking: false
+open_generation: false             # analytic; Forget@k uses vocab rank, not masked
+
+task: gsm8k
+n_train_examples: 4096
+seq_len: 1024
+
+method: sft                        # overridden per job
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lr: 3.0e-4
+n_train_steps: 800
+batch_size: 4
+grad_accum: 2
+
+deploy_temperature: 1.0
+# fine k grid for the sampling-effect curve (top-k reach), <= topk cache (2048)
+decode_budgets: [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
+
+wandb_mode: offline
+wandb_project: recoverable-forgetting
+output_dir: results/recoverable_forgetting/scaling

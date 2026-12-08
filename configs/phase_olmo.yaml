@@ -1,0 +1,71 @@
+# Discovery configuration for the access-versus-erasure phase diagram.
+# The launcher overrides model_revision, finetune_mode, rank/alpha, lr, branch,
+# and seed. Optimizer hyperparameters match OLMo-1B pretraining.
+name: phase_olmo
+seed: 42
+
+model_name: allenai/OLMo-1B
+model_revision: step549000-tokens2303B
+trust_remote_code: true
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [arc_challenge]
+n_probe_examples: 16
+filter_base_correct: false
+use_chat_template: false
+enable_thinking: false
+
+task: synthetic_math
+n_train_examples: 2048
+seq_len: 512
+
+method: sft
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: all-linear
+n_train_steps: 1200
+lr: 3.0e-4
+batch_size: 4
+grad_accum: 2
+gradient_checkpointing: false
+
+method_kwargs:
+  # OLMo-1B pretraining optimizer family/hyperparameters.
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-5
+  weight_decay: 0.1
+
+  pd_train_examples: 4096
+  pd_hidden_examples: 128
+  pd_semantic_examples: 32
+  pd_min_acquisition: 0.85
+  pd_a_eval_every: 100
+  pd_a_max_steps: 1200
+  pd_a_eval_n: 64
+  pd_stop_after_a: false
+
+  # One uninterrupted phase-B optimizer trajectory. Snapshots are selected at
+  # the first crossing of these held-out target-expertise bands.
+  pd_b_eval_every: 100
+  pd_b_max_steps: 1200
+  pd_b_eval_n: 64
+  pd_b_targets: [0.10, 0.20, 0.30]
+  pd_post_b_samples: 4
+
+  pd_restudy_budgets: [1, 4, 16, 64]
+  pd_restudy_epochs: 8
+  pd_restudy_max_steps: 128
+
+open_generation: true
+open_max_new_tokens: 8
+max_new_tokens: 64
+gen_batch_size: 16
+recovery_suite: false
+checkpoint: false
+resume: false
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting/phase_olmo

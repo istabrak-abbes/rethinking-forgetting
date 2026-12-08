@@ -1,0 +1,40 @@
+# MVP (one GPU): one ~1-3B instruction model, one new task, the temperature
+# recovery split. Fully offline-reproducible: synthetic_math new task + an
+# arithmetic ability probe that SFT can evict, plus an MC reasoning probe.
+# Override the method/seed on the command line:
+#   python -m recoverable_forgetting.cli run --config configs/mvp.yaml \
+#       --set method=grpo seed=1
+name: mvp
+seed: 42
+
+model_name: Qwen/Qwen3-1.7B
+dtype: bfloat16
+attn_impl: sdpa
+
+# old-ability probes (held-out evals the base passes)
+probes: [arithmetic, arc_easy]
+n_probe_examples: 128
+calib_fraction: 0.5
+
+# new task
+task: synthetic_math
+n_train_examples: 2048
+seq_len: 512
+
+# fine-tune (LoRA so the base policy = adapter disabled, one model in memory)
+method: sft            # sft | sft_smooth | grpo | grpo_kl | replay
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+n_train_steps: 400
+lr: 1.0e-4
+batch_size: 8
+grad_accum: 1
+
+# decoder / recovery
+deploy_temperature: 1.0
+decode_budgets: [1, 10, 100, 1000]
+max_new_tokens: 200
+eval_samples_per_probe: 16
+
+output_dir: results/recoverable_forgetting

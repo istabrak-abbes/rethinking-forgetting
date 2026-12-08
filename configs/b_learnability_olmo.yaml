@@ -1,0 +1,60 @@
+# Minimal Phase-B-only learnability pilot.
+#
+# The launcher overrides the OLMo revision and update operator. A cell passes
+# only if periodic held-out exact accuracy reaches 0.30 and a separate
+# 512-example confirmation set also reaches 0.30.
+name: b_learnability_olmo
+seed: 42
+
+model_name: allenai/OLMo-1B
+model_revision: step549000-tokens2303B
+trust_remote_code: true
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [arc_challenge]
+n_probe_examples: 16
+filter_base_correct: false
+use_chat_template: false
+enable_thinking: false
+
+task: synthetic_math
+n_train_examples: 2048
+seq_len: 512
+
+method: sft
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.0
+lora_target_modules: all-linear
+n_train_steps: 1200
+lr: 3.0e-4
+batch_size: 4
+grad_accum: 2
+gradient_checkpointing: false
+
+method_kwargs:
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  adam_eps: 1.0e-5
+  weight_decay: 0.1
+
+  bl_eval_every: 100
+  bl_train_eval_n: 64
+  bl_heldout_eval_n: 128
+  bl_confirm_eval_n: 512
+  bl_success_threshold: 0.30
+  bl_stop_on_success: true
+  bl_heldout_seed_offset: 20000
+
+open_generation: true
+open_max_new_tokens: 8
+max_new_tokens: 64
+gen_batch_size: 16
+recovery_suite: false
+checkpoint: false
+resume: false
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting/phase_b_pilot
+

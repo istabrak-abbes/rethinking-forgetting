@@ -1,0 +1,46 @@
+# Aggressive variant designed to INDUCE eviction (permanent forgetting), so the
+# SFT permanent-floor vs GRPO-recoverable split can actually appear.
+#   - heavier LoRA (r=64, high LR, many steps) hammers the logits
+#   - OPEN-generation eval: accuracy = does the model actually emit the answer
+#     when sampling (closed-set softmax over choices masks eviction)
+#   - probes include a generative arithmetic ability (cleanest eviction target)
+name: gsm8k_evict_qwen3
+seed: 42
+
+model_name: Qwen/Qwen3-1.7B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [mmlu, arc_challenge, arithmetic]
+n_probe_examples: 150
+calib_fraction: 0.5
+filter_base_correct: true
+use_chat_template: true
+enable_thinking: false
+
+# the open-generation eval is what makes permanent forgetting visible
+open_generation: true
+open_max_new_tokens: 16
+eval_samples_per_probe: 16
+
+task: gsm8k
+n_train_examples: 4096
+seq_len: 1024
+
+method: sft                    # overridden per job
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lr: 3.0e-4                     # aggressive: push toward eviction
+n_train_steps: 1200
+batch_size: 4
+grad_accum: 2
+
+deploy_temperature: 1.0
+decode_budgets: [1, 10, 100, 1000]
+max_new_tokens: 256
+
+wandb_mode: offline
+wandb_project: recoverable-forgetting
+
+output_dir: results/recoverable_forgetting

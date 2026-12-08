@@ -1,0 +1,67 @@
+# Randomized 2x2 acquisition x restudy experiment. A, B, and C are disjoint
+# base-unknown SQuAD sets. Phase A teaches A and C (600 steps over 300 items), B
+# remains novice, and all four recovery cells start from one post-DBpedia
+# checkpoint. Direct restudy trains/evaluates A or B; disjoint restudy trains C
+# once and evaluates both A and B. The difference-in-differences isolates the
+# item-specific benefit of acquisition beyond shared output-interface repair.
+name: realknow_llama3b_severity_800
+seed: 42
+
+model_name: meta-llama/Llama-3.2-3B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [arc_challenge]
+n_probe_examples: 20
+calib_fraction: 0.5
+filter_base_correct: false
+use_chat_template: false
+enable_thinking: false
+open_generation: true
+open_max_new_tokens: 16
+gen_batch_size: 8
+max_new_tokens: 32
+
+task: dbpedia
+n_train_examples: 4096
+seq_len: 512
+
+method: sft
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+n_train_steps: 400
+lr: 3.0e-4
+batch_size: 4
+grad_accum: 2
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+method_kwargs:
+  rk_design: randomized_interaction
+  rk_phase_a_steps: 800
+  rk_pool_size: 2000
+  rk_set_size: 150
+  # Transfer follow-up partitions the 150 withheld items into equal target and
+  # restorer sets; acquired A/C are subsampled to the same size.
+  rk_transfer_set_size: 75
+  # Controlled syntax-distance / gradient-alignment follow-up. All formats use
+  # the same acquired C facts and are evaluated on canonical, disjoint A/B.
+  rk_syntax_variants: [canonical, bare, instruction, suffix_instruction, xml, json]
+  rk_syntax_budgets: [2, 8, 32, 128]
+  rk_syntax_gradient_n: 8
+  cm_post_b_samples: 16
+  cm_restudy_budgets: [2, 4, 8, 16, 32, 64, 128, 256]
+  cm_b_method: sft
+
+recovery_suite: false
+checkpoint: true
+resume: true
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting/severity_800

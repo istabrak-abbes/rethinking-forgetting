@@ -1,0 +1,39 @@
+# Real continual-learning forgetting experiment.
+#   new task : GSM8K (math, verifier reward -> works for SFT *and* GRPO)
+#   old ability probes : MMLU + ARC-Challenge + WinoGrande (real, cached)
+#   base model : Qwen3-1.7B (instruct; passes the probes)
+# Decompose the post-fine-tune drop on the probes into permanent vs soft, and
+# compare SFT (evicts) against on-policy GRPO (recoverable).
+name: gsm8k_cl_qwen3
+seed: 42
+
+model_name: Qwen/Qwen3-1.7B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [mmlu, arc_challenge, winogrande]
+n_probe_examples: 200          # per probe; MC scoring is analytic + fast
+calib_fraction: 0.5
+filter_base_correct: true      # forgetting only on what the base knew
+use_chat_template: true        # natural format for the instruct base
+enable_thinking: false
+
+task: gsm8k
+n_train_examples: 4096
+seq_len: 1024
+
+method: sft                    # overridden per job by the launcher
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+n_train_steps: 300
+lr: 1.0e-4
+batch_size: 4
+grad_accum: 2
+
+deploy_temperature: 1.0
+decode_budgets: [1, 10, 100, 1000]
+max_new_tokens: 256
+eval_samples_per_probe: 8
+
+output_dir: results/recoverable_forgetting

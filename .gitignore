@@ -1,0 +1,15 @@
+# Allowlist: only code, configs, scripts, tests and the handoff material are tracked.
+/*
+!/recoverable_forgetting/
+!/configs/
+!/scripts/
+!/tests/
+!/handoff/
+!/requirements.txt
+!/README.md
+!/HANDOFF.md
+!/.gitignore
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/

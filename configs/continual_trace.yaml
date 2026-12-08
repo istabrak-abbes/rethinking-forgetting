@@ -1,0 +1,24 @@
+# TRACE benchmark, sequential continual-learning protocol.
+# Reports per-task performance after each task (R matrix) + average forgetting + BWT.
+# Sequence passed via --sequence. use_chat_template off (TRACE prompts are full
+# instructions; train/eval use the raw prompt, matching the TRACE setup).
+name: continual_trace
+seed: 42
+model_name: Qwen/Qwen3-4B
+dtype: bfloat16
+attn_impl: sdpa
+probes: [trace_cstance, trace_fomc, trace_scienceqa, trace_numglue_cm, trace_numglue_ds]
+use_chat_template: false
+enable_thinking: false
+n_train_examples: 2000
+seq_len: 1024
+method: sft
+finetune_mode: lora
+lora_r: 16
+lora_alpha: 32
+lr: 1.0e-4
+n_train_steps: 300
+batch_size: 4
+grad_accum: 2
+max_new_tokens: 64
+output_dir: results/recoverable_forgetting

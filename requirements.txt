@@ -1,0 +1,16 @@
+# Core (versions match the smart-lora jet_fingerprinting env on the cluster)
+torch==2.7.1
+transformers==4.53.0
+# Optional: only for the OLMo-1B intermediate-revision experiments (not needed for the handoff).
+# ai2-olmo==0.6.0
+datasets>=4.0.0
+accelerate
+peft==0.20.0
+numpy
+pyyaml
+# analysis / figures
+matplotlib
+# tests
+pytest
+# optional: swap in TRL's GRPOTrainer by registering an alternative method
+# trl

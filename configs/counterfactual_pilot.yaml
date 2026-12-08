@@ -1,0 +1,46 @@
+# Counterfactual-memory go/no-go pilot (strategy 2026-07-15 §8, days 3-5):
+# three branches (acquired / novice / exposure) on the smallest credible model.
+# World A = synthetic entity-relation world (48 entities, 2 relations); hidden
+# tests = unseen paraphrase templates + 2-hop compositions; interference B =
+# dbpedia at the moderate paper recipe. Branch comes via `cli counterfactual
+# --branch`; seeds {42,1,2} per submission.
+name: counterfactual_pilot
+seed: 42
+
+model_name: Qwen/Qwen3-0.6B
+dtype: bfloat16
+attn_impl: sdpa
+
+probes: [arc_challenge]        # unused by the pilot; loader requires >=1
+n_probe_examples: 20
+calib_fraction: 0.5
+filter_base_correct: false
+use_chat_template: true
+enable_thinking: false
+open_generation: true
+eval_samples_per_probe: 4
+deploy_temperature: 1.0
+max_new_tokens: 16
+open_max_new_tokens: 12
+
+task: dbpedia                  # interference task B
+n_train_examples: 4096
+seq_len: 256
+
+method: sft
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+n_train_steps: 600             # B steps; A steps via method_kwargs.cf_a_steps
+lr: 3.0e-4
+batch_size: 8
+grad_accum: 2
+method_kwargs:
+  cf_a_steps: 400
+  cf_budgets: [1, 2, 4, 8, 16, 32, 64, 128]
+  cf_restudy_epochs: 8
+
+recovery_suite: false
+checkpoint: true
+resume: true
+output_dir: results/recoverable_forgetting

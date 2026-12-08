@@ -1,0 +1,57 @@
+# Real-model oral lever, SFT arm, SHARP interference (winning probe recipe).
+# Interference = DBpedia->natural class name on the same texts: fully evicts the
+# acquired A..N codebook (probe code_drop 0.969, reach16 0.023) where GSM8K left
+# it untouched. Fixed 400 steps => all branches matched on interference by
+# construction. Phase A + restudy stay SFT; full restudy recovery curve.
+name: codebook_memory_llama3b_sharp_grpo2
+seed: 42
+model_name: meta-llama/Llama-3.2-3B
+dtype: bfloat16
+attn_impl: sdpa
+probes: [arc_challenge]
+n_probe_examples: 20
+calib_fraction: 0.5
+filter_base_correct: false
+use_chat_template: false
+enable_thinking: false
+open_generation: true
+open_max_new_tokens: 12
+max_new_tokens: 256
+gen_batch_size: 8
+task: dbpedia_if_natural
+n_train_examples: 4096
+seq_len: 1024
+method: sft
+finetune_mode: lora
+lora_r: 64
+lora_alpha: 128
+lora_dropout: 0.0
+n_train_steps: 500
+lr: 2.0e-4
+batch_size: 4
+grad_accum: 2
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+method_kwargs:
+  cm_train_examples: 4096
+  cm_hidden_examples: 256
+  cm_semantic_examples: 64
+  cm_a_steps: 600
+  cm_stop_after_a: false
+  cm_min_acquisition: 0.85
+  cm_post_b_samples: 16
+  cm_restudy_budgets: [1, 4, 16, 64, 128]
+  cm_restudy_epochs: 8
+  cm_restudy_max_steps: 128
+  cm_b_method: grpo
+  cm_b_method_kwargs:
+    group_size: 8
+    rl_max_new_tokens: 16
+    rl_max_prompt_tokens: 640
+    rollout_temperature: 1.0
+    lr: 4.0e-5
+    pg_micro_batch: 2
+recovery_suite: false
+checkpoint: true
+resume: true
+wandb_mode: disabled
+output_dir: results/recoverable_forgetting/codebook_llama3b_sharp_grpo2
