@@ -368,6 +368,439 @@ def crossed(acq: str, interf: str, seed: int, force=False):
     atomic_write(out, res)
 
 
+# ------------------------------------------------------------------ repair rank
+RR_RANKS = [1, 2, 4, 8, 16]
+
+
+def _rr_setup(cell: str, seed: int):
+    """Model at the post-interference state with a LoRA adapter ready for restudy.
+
+    Returns (cfg_for_eval, restudy_cfg, base, ft, tr, tok, T, reset, k)."""
+    if cell == "dbp_lora":
+        cfg = load_cfg(HEADLINE_CFG, seed=seed); k = 8
+    elif cell == "agn_lora":
+        cfg = _full_cell_cfg("llama3b_lora_agnews", seed); k = 8
+    elif cell in ("alp_lora", "alp_lora8"):     # alp_lora8: same checkpoint, k matched to WikiText (8)
+        _register_generative()
+        cfg = _generative_cfg("alpaca", 800, seed, 1e-3, "alpaca_s800_lr0.001_acqfix_full")
+        k = 32 if cell == "alp_lora" else 8
+    elif cell == "fdbp_full":
+        fcfg = _full_cell_cfg("llama3b_full_dbpedia", seed)
+        cfg = dataclasses.replace(fcfg, finetune_mode="lora", gradient_checkpointing=False, lr=3e-4); k = 32
+    elif cell.startswith("dose_alp_"):            # LoRA dose cell: continue its own adapter, k=8
+        cfg = _full_cell_cfg(cell, seed); k = 8
+    elif cell.startswith("dose_fdbp_"):           # full-FT dose cell: fresh LoRA restudy, k=32
+        fcfg = _full_cell_cfg(cell, seed)
+        cfg = dataclasses.replace(fcfg, finetune_mode="lora", gradient_checkpointing=False, lr=3e-4); k = 32
+    else:
+        raise ValueError(cell)
+    _seed_everything(seed)
+    base, ft, tr, tok = build_models(cfg, separate_full_base=False)
+    if cell == "fdbp_full" or cell.startswith("dose_fdbp_"):
+        T = _sets(fcfg, base, tok)
+        _load_full_into_peft(tr, ckpt.ckpt_dir(fcfg, "realknow_interaction_postB"))
+        init = str(OUT / "repairrank" / "_init" / f"{cell}_seed{seed}")
+        ckpt.save(tr, init)                       # zero-init adapter on the full-FT weights
+        rcfg = cfg
+    else:
+        T = _sets(cfg, base, tok)
+        init = ckpt.ckpt_dir(cfg, "realknow_interaction_postB")
+        kw = cfg.method_kwargs or {}
+        rcfg = dataclasses.replace(cfg, lr=float(kw["cm_restudy_lr"])) if kw.get("cm_restudy_lr") else cfg
+    reset = lambda: ckpt.load_into(tr, init)
+    assert reset(), init
+    return cfg, rcfg, base, ft, tr, tok, T, reset, k
+
+
+def _lora_factors(tr):
+    """Per LoRA module: (module, scale*B, A) as float32 tensors."""
+    out = []
+    for m in _lora_modules(tr):
+        out.append((m, m.scaling["default"] * m.lora_B["default"].weight.detach().float().clone(),
+                    m.lora_A["default"].weight.detach().float().clone()))
+    return out
+
+
+def _update_svd(before, after):
+    """SVD of the per-module update dW_after - dW_before, via its low-rank factors."""
+    import torch
+    svds = []
+    for (m, B0, A0), (_, B1, A1) in zip(before, after):
+        L = torch.cat([B1, B0], dim=1)                 # d_out x 2r
+        Rt = torch.cat([A1, -A0], dim=0).T             # d_in  x 2r
+        Q1, R1 = torch.linalg.qr(L); Q2, R2 = torch.linalg.qr(Rt)
+        Uc, S, Vch = torch.linalg.svd(R1 @ R2.T)
+        svds.append((m, Q1 @ Uc, S, Q2 @ Vch.T))       # U: d_out x q, V: d_in x q
+    return svds
+
+
+def _apply_truncated(svds, r, sign=1.0):
+    import torch
+    with torch.no_grad():
+        for m, U, S, V in svds:
+            q = S.numel() if r is None else min(r, S.numel())
+            delta = (U[:, :q] * S[:q]) @ V[:, :q].T
+            W = m.base_layer.weight
+            W.add_((sign * delta).to(W.dtype))
+
+
+def _subspace_overlap(svds_a, svds_b, r=4):
+    """Mean over modules of ||U_a^T U_b||_F^2 / r for the top-r left singular vectors."""
+    vals = []
+    for (_, Ua, _, _), (_, Ub, _, _) in zip(svds_a, svds_b):
+        q = min(r, Ua.shape[1], Ub.shape[1])
+        vals.append(float(((Ua[:, :q].T @ Ub[:, :q]) ** 2).sum() / q))
+    return float(np.mean(vals))
+
+
+def repairrank(cell: str, seed: int, force=False):
+    """How many dimensions does the repairing update need? Per module, keep the top-r singular
+    components of the restudy update (r in 1..16, plus full) and measure the A-B gap it restores."""
+    import torch
+    out = OUT / "repairrank" / f"{cell}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    t0 = time.time()
+    cfg, rcfg, base, ft, tr, tok, T, reset, k = _rr_setup(cell, seed)
+    ev = lambda: {x: _eval_open(ft, T[x], cfg)["greedy"] for x in "AB"}
+    res = {"mode": f"repairrank:{cell}", "seed": seed, "k": k, "k0": ev(), "rows": [], "overlap_top4": {}}
+    before = _lora_factors(tr)
+    mods = _lora_modules(tr)
+    snapshot = [m.base_layer.weight.detach().cpu().clone() for m in mods]   # exact restore, no bf16 drift
+    def restore():
+        with torch.no_grad():
+            for m, w in zip(mods, snapshot):
+                m.base_layer.weight.copy_(w.to(m.base_layer.weight.device))
+    arms = {"wikitext": wikitext_task(seed, T["nC"]), "C_true": T["C"], "direct_A": T["A"]}
+    svd_by_arm = {}
+    for arm, task in arms.items():
+        assert reset()
+        _train(tr, tok, task, rcfg, k, seed + k)
+        full = ev()
+        after = _lora_factors(tr)
+        svds = _update_svd(before, after)
+        svd_by_arm[arm] = [(m, U.cpu(), S.cpu(), V.cpu()) for m, U, S, V in svds]
+        energy = [float((S[:4] ** 2).sum() / (S ** 2).sum().clamp_min(1e-12)) for _, _, S, _ in svds]
+        res["rows"].append({"arm": arm, "rank": "full_adapter", **full,
+                            "top4_energy_mean": float(np.mean(energy))})
+        assert reset()                          # back to the post-interference adapter
+        for r in RR_RANKS + [None]:
+            _apply_truncated(svds, r, +1.0)
+            row = {"arm": arm, "rank": r if r is not None else "full", **ev()}
+            restore()
+            res["rows"].append(row)
+            logger.info("[repairrank %s %d] %-9s rank=%-4s A=%.3f B=%.3f", cell, seed, arm,
+                        row["rank"], row["A"], row["B"])
+            atomic_write(out.with_suffix(".partial.json"), res)
+        del svds, after
+        torch.cuda.empty_cache()
+    for a, b in (("wikitext", "C_true"), ("wikitext", "direct_A"), ("C_true", "direct_A")):
+        sa = [(m, U.cuda(), S, V) for m, U, S, V in svd_by_arm[a]]
+        sb = [(m, U.cuda(), S, V) for m, U, S, V in svd_by_arm[b]]
+        res["overlap_top4"][f"{a}_vs_{b}"] = _subspace_overlap(sa, sb, 4)
+        del sa, sb
+    res["wall_time_sec"] = time.time() - t0
+    atomic_write(out, res)
+
+
+# ------------------------------------------------------------------ second review (2026-12-13)
+def _rr_cfg(cell: str, seed: int):
+    """Config and post-interference adapter path of a LoRA cell (no model building)."""
+    cfg = load_cfg(HEADLINE_CFG, seed=seed) if cell == "dbp_lora" else _full_cell_cfg("llama3b_lora_agnews", seed)
+    return cfg, ckpt.ckpt_dir(cfg, "realknow_interaction_postB")
+
+
+def _ev_AB(ft, T, cfg):
+    return {x: _eval_open(ft, T[x], cfg)["greedy"] for x in "AB"}
+
+
+def _with_weights(mods):
+    """Exact snapshot/restore of the base weights of the given LoRA modules."""
+    import torch
+    snap = [m.base_layer.weight.detach().cpu().clone() for m in mods]
+    def restore():
+        with torch.no_grad():
+            for m, w in zip(mods, snap):
+                m.base_layer.weight.copy_(w.to(m.base_layer.weight.device))
+    return restore
+
+
+def fictwiki(seed: int, force=False):
+    """WikiText restudy on randomly assigned FICTIONAL facts (cannot be inferred from Wikipedia).
+    Reuses the semantic-holdout post-interference checkpoints (LoRA DBpedia interference);
+    evaluation uses the held-out fourth wording."""
+    import torch
+    from .data.synthfacts import build_entity_splits, build_semantic_fact_task
+    out = OUT / "fictwiki" / f"seed{seed}.json"
+    if out.exists() and not force:
+        return
+    t0 = time.time()
+    cfg = load_cfg("configs/semantic_holdout_llama3b.yaml", seed=seed)
+    _seed_everything(seed)
+    sp = build_entity_splits(seed, n_per_split=int(cfg.method_kwargs.get("sh_entities_per_set", 30)))
+    T = {"A": build_semantic_fact_task("semantic_holdout_A", sp["acquired"], "acquisition"),
+         "B": build_semantic_fact_task("semantic_holdout_B", sp["novice"], "acquisition")}
+    C = build_semantic_fact_task("semantic_holdout_restudy_C", sp["interference"], "restoration")
+    base, ft, tr, tok = build_models(cfg)
+    init = ckpt.ckpt_dir(cfg, "semantic_holdout_postB")
+    reset = lambda: ckpt.load_into(tr, init)
+    assert reset(), init
+    nC = len(C.sft_examples)
+    wiki = wikitext_task(seed, nC)
+    res = {"mode": "fictwiki", "seed": seed, "k0": _ev_AB(ft, T, cfg), "rows": []}
+    params = [p for p in tr.parameters() if p.requires_grad]
+    for arm, task, ks in (("wikitext", wiki, [4, 8, 16, 32]), ("C_restudy", C, [8])):
+        for k in ks:
+            assert reset()
+            p0 = [p.detach().clone() for p in params]
+            _train(tr, tok, task, cfg, k, seed + k)
+            row = {"arm": arm, "k": k, **_ev_AB(ft, T, cfg)}
+            res["rows"].append(row)
+            logger.info("[fictwiki %d] %s k=%d A=%.3f B=%.3f", seed, arm, k, row["A"], row["B"])
+            if arm == "wikitext" and k == 8:              # random update, same per-tensor norm
+                delta = [(p.detach() - q) for p, q in zip(params, p0)]
+                assert reset()
+                g = torch.Generator(device="cpu").manual_seed(seed)
+                with torch.no_grad():
+                    for p, dlt in zip(params, delta):
+                        r = torch.randn(p.shape, generator=g).to(p.device, p.dtype)
+                        p.add_(r * (dlt.float().norm() / r.float().norm().clamp_min(1e-12)).to(p.dtype))
+                res["rows"].append({"arm": "random_norm_matched", "k": 8, **_ev_AB(ft, T, cfg)})
+                del delta
+            del p0
+            atomic_write(out.with_suffix(".partial.json"), res)
+    res["wall_time_sec"] = time.time() - t0
+    atomic_write(out, res)
+
+
+def rankrestudy(cell: str, seed: int, force=False):
+    """Restudy trained AT rank r from the start (fresh rank-r LoRA on the merged post-interference
+    weights), instead of truncating a successful update afterwards. r in {1, 4, 64}."""
+    from peft import LoraConfig, get_peft_model
+    from .decode import ModelWrapper
+    out = OUT / "rankrestudy" / f"{cell}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    t0 = time.time()
+    cfg, rcfg, base, ft, tr, tok, T, reset, k = _rr_setup(cell, seed)
+    arms = (("direct_A", T["A"]), ("direct_B", T["B"])) if cell == "alp_lora" else (("wikitext", wikitext_task(seed, T["nC"])),)
+    merged = tr.merge_and_unload()
+    res = {"mode": f"rankrestudy:{cell}", "seed": seed, "k": k, "rows": []}
+    for r in (1, 4, 64):
+        pm = get_peft_model(merged, LoraConfig(r=r, lora_alpha=2 * r, lora_dropout=0.0,
+                                               target_modules=cfg.lora_target_modules, task_type="CAUSAL_LM"))
+        w = ModelWrapper(cfg.model_name, model=pm, tokenizer=tok, device="cuda"); w.gen_batch_size = cfg.gen_batch_size
+        init = str(OUT / "rankrestudy" / "_init" / f"{cell}_seed{seed}_r{r}")
+        ckpt.save(pm, init)
+        if r == 1:
+            res["k0"] = _ev_AB(w, T, cfg)
+        for arm, task in arms:
+            assert ckpt.load_into(pm, init)
+            _train(pm, tok, task, dataclasses.replace(rcfg, gradient_checkpointing=False), k, seed + k)
+            row = {"arm": arm, "rank": r, **_ev_AB(w, T, cfg)}
+            res["rows"].append(row)
+            logger.info("[rankrestudy %s %d] r=%d %s A=%.3f B=%.3f", cell, seed, r, arm, row["A"], row["B"])
+            atomic_write(out.with_suffix(".partial.json"), res)
+        merged = pm.unload()
+    res["wall_time_sec"] = time.time() - t0
+    atomic_write(out, res)
+
+
+def _rank_delta(before, after, r=4):
+    """Top-r factors of each module's update: list of (U_r * S_r, V_r) on CPU."""
+    return [((U[:, :r] * S[:r]).cpu(), V[:, :r].cpu()) for _, U, S, V in _update_svd(before, after)]
+
+
+def transfer(cell: str, seed: int, force=False):
+    """Does the rank-4 WikiText repair of one model restore the taught facts of ANOTHER model?
+    Recipient: (cell, seed). Donors: same cell / other seed (different fact sets), other LoRA
+    classification task / same seed. Controls: the recipient's own rank-4 repair, and a random
+    rank-4 update with the donor's per-module norm. Also: the recipient's direct-A update
+    projected onto its own WikiText top-4 subspace."""
+    import torch
+    out = OUT / "transfer" / f"{cell}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    t0 = time.time()
+    cfg, rcfg, base, ft, tr, tok, T, reset, k = _rr_setup(cell, seed)
+    mods = _lora_modules(tr); restore = _with_weights(mods)
+    other = {42: 43, 43: 44, 44: 46, 46: 47, 47: 42}[seed]
+    donors = {"self": (cell, seed), "other_seed": (cell, other),
+              "other_task": ("agn_lora" if cell == "dbp_lora" else "dbp_lora", seed)}
+    res = {"mode": f"transfer:{cell}", "seed": seed, "k": k, "donors": donors, "k0": _ev_AB(ft, T, cfg), "rows": []}
+
+    def apply(deltas, sign=1.0):
+        with torch.no_grad():
+            for m, (US, V) in zip(mods, deltas):
+                W = m.base_layer.weight
+                W.add_((sign * (US.to(W.device) @ V.to(W.device).T)).to(W.dtype))
+
+    def donor_delta(dcell, dseed):
+        _, dinit = _rr_cfg(dcell, dseed)
+        assert ckpt.load_into(tr, dinit), dinit
+        b = _lora_factors(tr)
+        _train(tr, tok, wikitext_task(dseed, T["nC"]), rcfg, k, dseed + k)
+        return _rank_delta(b, _lora_factors(tr))
+
+    for name, (dcell, dseed) in donors.items():
+        d = donor_delta(dcell, dseed)
+        assert reset(); restore()
+        apply(d)
+        row = {"donor": name, "donor_cell": dcell, "donor_seed": dseed, **_ev_AB(ft, T, cfg)}
+        restore()
+        res["rows"].append(row)
+        logger.info("[transfer %s %d] donor=%s A=%.3f B=%.3f", cell, seed, name, row["A"], row["B"])
+        if name == "other_seed":                         # random rank-4 update, donor's per-module norms
+            g = torch.Generator(device="cpu").manual_seed(seed)
+            rnd = []
+            for US, V in d:
+                Ur = torch.randn(US.shape, generator=g); Vr = torch.linalg.qr(torch.randn(V.shape, generator=g))[0]
+                scale = (US @ V.T).norm() / (Ur @ Vr.T).norm().clamp_min(1e-12)
+                rnd.append((Ur * scale, Vr))
+            apply(rnd); res["rows"].append({"donor": "random_rank4", **_ev_AB(ft, T, cfg)}); restore()
+        atomic_write(out.with_suffix(".partial.json"), res)
+        del d
+        torch.cuda.empty_cache()
+    # projection: recipient's direct-A update restricted to its own WikiText top-4 subspace
+    assert reset(); b = _lora_factors(tr)
+    _train(tr, tok, wikitext_task(seed, T["nC"]), rcfg, k, seed + k)
+    w_svd = [(U[:, :4].cpu(), V[:, :4].cpu()) for _, U, S, V in _update_svd(b, _lora_factors(tr))]
+    assert reset(); b = _lora_factors(tr)
+    _train(tr, tok, T["A"], rcfg, k, seed + k)
+    d_svd = [(U.cpu(), S.cpu(), V.cpu()) for _, U, S, V in _update_svd(b, _lora_factors(tr))]
+    assert reset(); restore()
+    proj = []
+    for (Uw, Vw), (Ud, Sd, Vd) in zip(w_svd, d_svd):
+        M = (Uw.T @ Ud) * Sd @ (Vd.T @ Vw)                 # 4x4
+        proj.append((Uw @ M, Vw))
+    apply(proj); res["rows"].append({"donor": "directA_projected_on_wiki4", **_ev_AB(ft, T, cfg)}); restore()
+    full_dir = [(Ud * Sd, Vd) for Ud, Sd, Vd in d_svd]
+    apply(full_dir); res["rows"].append({"donor": "directA_full", **_ev_AB(ft, T, cfg)}); restore()
+    logger.info("[transfer %s %d] %s", cell, seed, res["rows"][-2:])
+    res["wall_time_sec"] = time.time() - t0
+    atomic_write(out, res)
+
+
+def lrsens(cell: str, seed: int, lr: float, force=False):
+    """Restoration curves at another restudy learning rate (default recipe: 3e-4)."""
+    out = OUT / "lrsens" / f"{cell}_lr{lr:g}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    t0 = time.time()
+    cfg, rcfg, base, ft, tr, tok, T, reset, k = _rr_setup(cell, seed)
+    rcfg = dataclasses.replace(rcfg, lr=lr)
+    res = {"mode": f"lrsens:{cell}", "seed": seed, "lr": lr, "k0": _ev_AB(ft, T, cfg), "rows": []}
+    for arm, task in (("wikitext", wikitext_task(seed, T["nC"])), ("direct_A", T["A"]), ("direct_B", T["B"])):
+        for kk in (8, 32, 64):
+            assert reset()
+            _train(tr, tok, task, rcfg, kk, seed + kk)
+            row = {"arm": arm, "k": kk, **_ev_AB(ft, T, cfg)}
+            res["rows"].append(row)
+            logger.info("[lrsens %s lr=%g %d] %s k=%d A=%.3f B=%.3f", cell, lr, seed, arm, kk, row["A"], row["B"])
+            atomic_write(out.with_suffix(".partial.json"), res)
+    res["wall_time_sec"] = time.time() - t0
+    atomic_write(out, res)
+
+
+# ------------------------------------------------------------------ panel review (2026-12-14)
+def rankbase(cell: str, seed: int, force=False):
+    """Baseline for 'the repair is low-rank'. Does rank-r truncation keep most of ANY effect of a
+    k-step restudy update? Per arm, alongside the A-B gap, the update's loss reduction on its own
+    training examples (its generic effect) and on held-out WikiText, at r in {1, 4, 16, full}."""
+    import torch
+    from .loss_geometry import _mean_loss
+    out = OUT / "rankbase" / f"{cell}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    t0 = time.time()
+    cfg, rcfg, base, ft, tr, tok, T, reset, k = _rr_setup(cell, seed)
+    wt = wikitext_task(seed, T["nC"])
+    seen = set(wt.sft_examples)
+    held = [x for x in wikitext_task(seed + 7777, 400).sft_examples if x not in seen][:64]
+    loss = lambda ex: _mean_loss(tr, tok, ex, cfg)
+    ev = lambda: {x: _eval_open(ft, T[x], cfg)["greedy"] for x in "AB"}
+    res = {"mode": f"rankbase:{cell}", "seed": seed, "k": k, "k0": ev(), "rows": []}
+    before = _lora_factors(tr)
+    mods = _lora_modules(tr)
+    restore = _with_weights(mods)
+    arms = {"wikitext": wt, "C_true": T["C"], "direct_A": T["A"], "direct_B": T["B"]}
+    held0 = loss(held)
+    for arm, task in arms.items():
+        own = list(task.sft_examples)[:64]
+        assert reset()
+        own0 = loss(own)
+        _train(tr, tok, task, rcfg, k, seed + k)
+        after = _lora_factors(tr)
+        svds = _update_svd(before, after)
+        energy = [float((S[:4] ** 2).sum() / (S ** 2).sum().clamp_min(1e-12)) for _, _, S, _ in svds]
+        res["rows"].append({"arm": arm, "rank": "full_adapter", **ev(), "own": own0 - loss(own),
+                            "held": held0 - loss(held), "top4_energy_mean": float(np.mean(energy))})
+        assert reset()
+        for r in (1, 4, 16, None):
+            _apply_truncated(svds, r, +1.0)
+            row = {"arm": arm, "rank": r if r is not None else "full", **ev(),
+                   "own": own0 - loss(own), "held": held0 - loss(held), "own0": own0, "held0": held0}
+            restore()
+            res["rows"].append(row)
+            logger.info("[rankbase %s %d] %-9s r=%-4s A=%.3f B=%.3f dOwn=%.4f dHeld=%.4f", cell, seed, arm,
+                        row["rank"], row["A"], row["B"], row["own"], row["held"])
+            atomic_write(out.with_suffix(".partial.json"), res)
+        del svds, after
+        torch.cuda.empty_cache()
+    res["wall_time_sec"] = time.time() - t0
+    atomic_write(out, res)
+
+
+def instructchat(pair: str, seed: int, force=False):
+    """Release instruct models scored with their own chat template, per item, before and after
+    WikiText restudy (k=8, 32), so A can be restricted to items that fail under the template too."""
+    import torch
+    from .resub_side import PAIRS, _cfg_for
+    from .data.realknow import load_realknow_pool
+    from .resub_side import POOL_N, POOL_SEED
+    out = OUT / "instructchat" / f"{pair}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    t0 = time.time()
+    prev = json.loads(Path(f"results/recoverable_forgetting/resub_side/instruct/{pair}_seed{seed}.json").read_text())
+    pool = {str(it["id"]): it for it in load_realknow_pool(POOL_SEED, POOL_N)}
+    A = [pool[i] for i in prev["A_ids"]]; B = [pool[i] for i in prev["B_ids"]]
+    tA, tB = build_qa_task("ic_A", A), build_qa_task("ic_B", B)
+    cfg = _cfg_for(PAIRS[pair][1], seed)
+    _seed_everything(seed)
+    base, ft, tr, tok = build_models(cfg, separate_full_base=False)
+    init = str(OUT / "instructchat" / "_init" / f"{pair}_seed{seed}")
+    ckpt.save(tr, init)
+
+    def chat(items):
+        hits = []
+        for it in items:
+            msgs = [{"role": "user", "content": f"Answer with a short phrase only. {it['question'].strip()}"}]
+            prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            ids = tok(prompt, return_tensors="pt", add_special_tokens=False).to(next(tr.parameters()).device)
+            with torch.no_grad():
+                gen = tr.generate(**ids, max_new_tokens=32, do_sample=False, pad_token_id=tok.pad_token_id)
+            hits.append(bool(_match(it, tok.decode(gen[0, ids["input_ids"].shape[1]:], skip_special_tokens=True))))
+        return hits
+
+    def snap():
+        return {"raw_A": _eval_open(ft, tA, cfg)["per_item"], "raw_B": _eval_open(ft, tB, cfg)["per_item"],
+                "chat_A": chat(A), "chat_B": chat(B)}
+    res = {"mode": f"instructchat:{pair}", "seed": seed, "k0": snap(), "rows": []}
+    logger.info("[instructchat %s %d] k0 chatA=%.3f chatB=%.3f", pair, seed,
+                np.mean(res["k0"]["chat_A"]), np.mean(res["k0"]["chat_B"]))
+    for k in (8, 32):
+        assert ckpt.load_into(tr, init)
+        _train(tr, tok, wikitext_task(seed, len(A)), cfg, k, seed + k)
+        res["rows"].append({"arm": "wikitext", "k": k, **snap()})
+        r = res["rows"][-1]
+        logger.info("[instructchat %s %d] k=%d rawA=%.3f rawB=%.3f chatA=%.3f chatB=%.3f", pair, seed, k,
+                    np.mean(r["raw_A"]), np.mean(r["raw_B"]), np.mean(r["chat_A"]), np.mean(r["chat_B"]))
+        atomic_write(out.with_suffix(".partial.json"), res)
+    res["wall_time_sec"] = time.time() - t0
+    atomic_write(out, res)
+
+
 def _match(item, text):
     from .data.realknow import answer_verifier
     return bool(answer_verifier(list(item["answers"]))(text))
@@ -376,7 +809,7 @@ def _match(item, text):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["freshlora", "fullrestudy", "mechanism", "instructctl", "crossed"])
+    ap.add_argument("mode", choices=["freshlora", "fullrestudy", "mechanism", "instructctl", "crossed", "repairrank", "fictwiki", "rankrestudy", "transfer", "lrsens", "rankbase", "instructchat"])
     ap.add_argument("--acq", default="lora"); ap.add_argument("--interf", default="lora")
     ap.add_argument("--seed", type=int, required=True); ap.add_argument("--cell", default="llama3b_full_dbpedia")
     ap.add_argument("--pair", default="qwen"); ap.add_argument("--lr", type=float, default=1e-4)
@@ -390,6 +823,20 @@ def main():
         mechanism(a.seed, a.force)
     elif a.mode == "instructctl":
         instructctl(a.pair, a.seed, a.force)
+    elif a.mode == "repairrank":
+        repairrank(a.cell, a.seed, a.force)
+    elif a.mode == "fictwiki":
+        fictwiki(a.seed, a.force)
+    elif a.mode == "rankrestudy":
+        rankrestudy(a.cell, a.seed, a.force)
+    elif a.mode == "transfer":
+        transfer(a.cell, a.seed, a.force)
+    elif a.mode == "lrsens":
+        lrsens(a.cell, a.seed, a.lr, a.force)
+    elif a.mode == "rankbase":
+        rankbase(a.cell, a.seed, a.force)
+    elif a.mode == "instructchat":
+        instructchat(a.pair, a.seed, a.force)
     else:
         crossed(a.acq, a.interf, a.seed, a.force)
 

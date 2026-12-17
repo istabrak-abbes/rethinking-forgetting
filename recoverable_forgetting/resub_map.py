@@ -164,6 +164,19 @@ for _st in (100, 200, 400, 1600):
 for _st in (100, 200, 800, 1600):
     CELLS[f"dose_fdbp_s{_st}"] = dict(base=LLAMA, task="dbpedia", method="sft", full=True,
                                        grid=_grid([1e-4], [_st]), labels=DBPEDIA_LABELS, dose=True)
+# Panel review (2026-12-14): is "method" more than severity?  LoRA DBpedia dose sweep at the
+# headline LR (longer doses than the gated 400) and at the Alpaca LR (1e-3, matched to dose_alp).
+for _st in (800, 1600, 3200):
+    CELLS[f"dose_dbp_s{_st}"] = dict(base=LLAMA, task="dbpedia", method="sft",
+                                      grid=_grid([3e-4], [_st]), labels=DBPEDIA_LABELS, dose=True)
+for _st in (100, 200, 400, 800, 1600):
+    CELLS[f"dose_dbphi_s{_st}"] = dict(base=LLAMA, task="dbpedia", method="sft",
+                                        grid=_grid([1e-3], [_st]), labels=DBPEDIA_LABELS, dose=True)
+# 8B rows: the 3B map recipes transferred unchanged (fixed, not re-gated).
+CELLS["llama8b_lora_dbpedia"] = dict(base=LLAMA, model="meta-llama/Llama-3.1-8B", task="dbpedia", method="sft",
+                                     grid=_grid([3e-4], [400]), labels=DBPEDIA_LABELS, dose=True)
+CELLS["llama8b_lora_alpaca"] = dict(base=LLAMA, model="meta-llama/Llama-3.1-8B", task="alpaca", method="sft",
+                                    grid=_grid([1e-3], [800]), dose=True)
 FULL_LR = 5e-5      # full-FT acquisition/restudy LR (as in the full-parameter study)
 LORA_LR = 3e-4      # LoRA acquisition/restudy LR (headline)
 
