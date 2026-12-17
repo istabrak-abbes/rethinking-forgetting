@@ -801,6 +801,112 @@ def instructchat(pair: str, seed: int, force=False):
     atomic_write(out, res)
 
 
+# ------------------------------------------------------------------ second panel (2026-12-17)
+def chatrandom(pair: str, seed: int, force=False):
+    """Control for instructchat: per-item chat-template readout after a random update with the same
+    per-tensor norm as the WikiText k=8 update. Same items, seeds and template as instructchat."""
+    import torch
+    from .data.realknow import load_realknow_pool
+    from .resub_side import PAIRS, POOL_N, POOL_SEED, _cfg_for
+    out = OUT / "chatrandom" / f"{pair}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    prev = json.loads(Path(f"results/recoverable_forgetting/resub_side/instruct/{pair}_seed{seed}.json").read_text())
+    pool = {str(it["id"]): it for it in load_realknow_pool(POOL_SEED, POOL_N)}
+    items = {"A": [pool[i] for i in prev["A_ids"]], "B": [pool[i] for i in prev["B_ids"]]}
+    cfg = _cfg_for(PAIRS[pair][1], seed)
+    _seed_everything(seed)
+    base, ft, tr, tok = build_models(cfg, separate_full_base=False)
+    init = str(OUT / "chatrandom" / "_init" / f"{pair}_seed{seed}")
+    ckpt.save(tr, init)
+    params = [p for p in tr.parameters() if p.requires_grad]
+
+    def chat(xs):
+        hits = []
+        for it in xs:
+            msgs = [{"role": "user", "content": f"Answer with a short phrase only. {it['question'].strip()}"}]
+            prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            ids = tok(prompt, return_tensors="pt", add_special_tokens=False).to(params[0].device)
+            with torch.no_grad():
+                gen = tr.generate(**ids, max_new_tokens=32, do_sample=False, pad_token_id=tok.pad_token_id)
+            hits.append(_match(it, tok.decode(gen[0, ids["input_ids"].shape[1]:], skip_special_tokens=True)))
+        return hits
+    snap = lambda: {f"chat_{x}": chat(items[x]) for x in "AB"}
+    res = {"mode": f"chatrandom:{pair}", "seed": seed, "k0": snap(), "rows": []}
+    p0 = [p.detach().clone() for p in params]
+    _train(tr, tok, wikitext_task(seed, len(items["A"])), cfg, 8, seed + 8)
+    norms = [(p.detach() - q).float().norm() for p, q in zip(params, p0)]
+    for draw in range(3):
+        assert ckpt.load_into(tr, init)
+        g = torch.Generator(device="cpu").manual_seed(1000 * seed + draw)
+        with torch.no_grad():
+            for p, n in zip(params, norms):
+                r = torch.randn(p.shape, generator=g).to(p.device)
+                p.add_((r * (n / r.norm().clamp_min(1e-12))).to(p.dtype))
+        res["rows"].append({"arm": "random_norm_matched", "k": 8, "draw": draw, **snap()})
+        r = res["rows"][-1]
+        logger.info("[chatrandom %s %d] draw %d chatA=%.3f chatB=%.3f", pair, seed, draw, np.mean(r["chat_A"]), np.mean(r["chat_B"]))
+    atomic_write(out, res)
+
+
+def labelmask(cell: str, seed: int, force=False):
+    """Is a blocked fact only outcompeted by the class labels? At the post-interference state, forbid
+    every class-label first token at the first generated position and reread A and B; also log the
+    gold and best-label log-probs before and after k=8 WikiText restudy."""
+    import torch
+    from . import resub_map as m
+    from .codebook_memory import _mean_logliks
+    from .rebuttal_exps import DBPEDIA_LABELS
+    out = OUT / "labelmask" / f"{cell}_seed{seed}.json"
+    if out.exists() and not force:
+        return
+    cfg, rcfg, base, ft, tr, tok, T, reset, k = _rr_setup(cell, seed)
+    labels = sorted(DBPEDIA_LABELS if cell == "dbp_lora" else m.CELLS["llama3b_lora_agnews"]["labels"])
+    assert labels
+    forms = {f"{sp}{w}" for l in labels for w in (l, l.capitalize(), l.upper()) for sp in ("", " ")}
+    ban = sorted({tok(f, add_special_tokens=False)["input_ids"][0] for f in forms})
+
+    def mask(step_start):
+        def proc(ids, scores):
+            if ids.shape[1] == step_start:
+                scores = scores.clone(); scores[:, ban] = float("-inf")
+            return scores
+        return proc
+
+    def read(task, masked):
+        from transformers import LogitsProcessorList
+        hits, txts = [], []
+        for prompt, _ in task.eval_examples:
+            ids = tok(prompt, return_tensors="pt").to(next(tr.parameters()).device); n = ids["input_ids"].shape[1]
+            with torch.no_grad():
+                gen = tr.generate(input_ids=ids["input_ids"], attention_mask=ids["attention_mask"],
+                                  max_new_tokens=cfg.open_max_new_tokens, do_sample=False, pad_token_id=tok.pad_token_id,
+                                  logits_processor=LogitsProcessorList([mask(n)] if masked else []))
+            t = tok.decode(gen[0, n:], skip_special_tokens=True); txts.append(t); hits.append(bool(task.reward(prompt, t) > 0))
+        return hits, txts
+
+    def snap():
+        o = {}
+        for x in "AB":
+            ex = list(T[x].eval_examples)
+            gold = _mean_logliks(ft, [(p, " " + str(g)) for p, g in ex], cfg.seq_len, batch_size=8)
+            flat = _mean_logliks(ft, [(p, " " + l.capitalize()) for p, _ in ex for l in labels], cfg.seq_len, batch_size=32)
+            lab = np.array(flat).reshape(len(ex), len(labels)).max(1).tolist()
+            plain, tp = read(T[x], False); masked, tm = read(T[x], True)
+            banned = [tok(" " + str(g), add_special_tokens=False)["input_ids"][0] in ban for _, g in ex]
+            o[x] = {"plain": plain, "masked": masked, "gold_lp": gold, "label_lp": lab, "gold_banned": banned, "text_masked": tm, "text": tp}
+        return o
+    assert reset()
+    res = {"mode": f"labelmask:{cell}", "seed": seed, "k": 8, "n_ban": len(ban), "k0": snap()}
+    _train(tr, tok, wikitext_task(seed, T["nC"]), rcfg, 8, seed + 8)
+    res["wikitext8"] = snap()
+    for w in ("k0", "wikitext8"):
+        logger.info("[labelmask %s %d] %s %s", cell, seed, w,
+                    {x: (round(np.mean(res[w][x]["plain"]), 3), round(np.mean(res[w][x]["masked"]), 3),
+                         round(np.mean(res[w][x]["gold_lp"]), 2), round(np.mean(res[w][x]["label_lp"]), 2)) for x in "AB"})
+    atomic_write(out, res)
+
+
 def _match(item, text):
     from .data.realknow import answer_verifier
     return bool(answer_verifier(list(item["answers"]))(text))
@@ -809,7 +915,7 @@ def _match(item, text):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["freshlora", "fullrestudy", "mechanism", "instructctl", "crossed", "repairrank", "fictwiki", "rankrestudy", "transfer", "lrsens", "rankbase", "instructchat"])
+    ap.add_argument("mode", choices=["freshlora", "fullrestudy", "mechanism", "instructctl", "crossed", "repairrank", "fictwiki", "rankrestudy", "transfer", "lrsens", "rankbase", "instructchat", "chatrandom", "labelmask"])
     ap.add_argument("--acq", default="lora"); ap.add_argument("--interf", default="lora")
     ap.add_argument("--seed", type=int, required=True); ap.add_argument("--cell", default="llama3b_full_dbpedia")
     ap.add_argument("--pair", default="qwen"); ap.add_argument("--lr", type=float, default=1e-4)
@@ -837,6 +943,10 @@ def main():
         rankbase(a.cell, a.seed, a.force)
     elif a.mode == "instructchat":
         instructchat(a.pair, a.seed, a.force)
+    elif a.mode == "chatrandom":
+        chatrandom(a.pair, a.seed, a.force)
+    elif a.mode == "labelmask":
+        labelmask(a.cell, a.seed, a.force)
     else:
         crossed(a.acq, a.interf, a.seed, a.force)
 

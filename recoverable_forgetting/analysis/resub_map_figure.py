@@ -1,8 +1,9 @@
 """Main figure of the ICML paper, from raw JSON via generated/numbers.json + curves.
 
 (a) map: content-free (WikiText) gap at k=8 vs peak direct gap (k<=32), one point per cell, dose sweeps as trajectories
-(b) zero-step log-prob advantage vs content-free gap (pre-registered predictor H2)
-(c) repair rank: share of the restoring update's effect kept at rank r (resub_review repairrank)
+(b) dose sweeps at the matched budget k=32, both probes
+(c) zero-step log-prob advantage vs content-free gap (pre-registered predictor H2)
+rank_figure (appendix): share of the restoring update's effect kept at rank r (resub_review repairrank)
 Run: python -m recoverable_forgetting.analysis.resub_map_figure
 """
 import json
@@ -48,7 +49,7 @@ def main():
     X = S["_cross_cell"]
     plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False,
                          "axes.titleweight": "bold", "axes.titlesize": 9.5})
-    fig, axs = plt.subplots(1, 3, figsize=(13.5, 3.7))
+    fig, axs = plt.subplots(1, 3, figsize=(13.5, 3.7), gridspec_kw={"width_ratios": [1.15, 1, 1]})
     dose = [d for d in S["_dose"] if (d["method"], d["steps"]) != ("Dbp", 3200)]   # lost plasticity, see resub_numbers
     DOSE_STYLE = {"Alp": ("Alpaca dose sweep (LoRA)", COLORS["generative"], "o"),
                   "Fdbp": ("DBpedia dose sweep (full FT)", COLORS["classification"], "s"),
@@ -74,11 +75,25 @@ def main():
                     bbox=BOX, arrowprops=dict(arrowstyle="-", color="#888", lw=0.4, shrinkA=0, shrinkB=4))
     ax.set_xlim(-0.05, 1.0); ax.set_ylim(-0.05, 1.0)
     ax.set_xlabel("unrelated-text restoration gap (WikiText, $k$=8)"); ax.set_ylabel("direct savings gap (peak $k\\leq$32)")
-    ax.set_title("(a) Unrelated-text restoration fades first")
+    ax.set_title("(a) Settings at near-zero or reduced access")
     ax.legend(fontsize=6.5, loc="lower right", frameon=False)
 
-    # (b) zero-step predictor, map settings plus dose settings --------------------------------
+    # (b) the three dose sweeps at one matched budget, k=32 for both probes -------------------
     ax = axs[1]
+    for m, (lab, col, mk) in DOSE_STYLE.items():
+        q = sorted([d for d in dose if d["method"] == m], key=lambda d: d["steps"])
+        c = {"Alp": COLORS["generative"], "Fdbp": "#ff7f0e", "Dbp": COLORS["classification"]}[m]
+        x = [d["steps"] for d in q]
+        ax.plot(x, [d["d32"] for d in q], color=c, ls="--", marker=mk, ms=4, mfc="white", lw=1.4)
+        ax.plot(x, [d["cf32"] for d in q], color=c, ls="-", marker=mk, ms=4, lw=1.8, label=lab.replace(" dose sweep", ""))
+    ax.plot([], [], color="#555", ls="-", label="WikiText restudy"); ax.plot([], [], color="#555", ls="--", label="direct relearning")
+    ax.set_xscale("log", base=2); ax.set_xticks([100, 200, 400, 800, 1600]); ax.set_xticklabels(["100", "200", "400", "800", "1600"])
+    ax.minorticks_off(); ax.set_ylim(-0.05, 1.0)
+    ax.set_xlabel("interference steps"); ax.set_ylabel("$A-B$ gap at $k$=32 (both probes)")
+    ax.set_title("(b) Unrelated-text restoration fades first"); ax.grid(True, ls=":", alpha=0.5); ax.legend(fontsize=6.5, ncol=2, loc="upper right")
+
+    # (c) zero-step predictor, map settings plus dose settings --------------------------------
+    ax = axs[2]
     xs = []
     for p, (lab, fam, tune, partial) in CELLS.items():
         c = S[p]; x, y = np.mean(c["lp0"]), np.mean(c["cf8"]); xs.append(x)
@@ -96,10 +111,12 @@ def main():
                         f"with dose settings: {float(X['PredRhoDose']):.2f} ({len(xs) + nd})",
             transform=ax.transAxes, va="top", fontsize=8)
     ax.set_xlabel("gold log-prob, $A-B$, before restudy (nats/token)"); ax.set_ylabel("unrelated-text restoration gap ($k$=8)")
-    ax.set_title("(b) One forward pass places a model"); ax.grid(True, ls=":", alpha=0.5)
+    ax.set_title("(c) Likelihood advantage and restoration"); ax.grid(True, ls=":", alpha=0.5)
 
+    fig.tight_layout()
+    fig.savefig(OUT / "map_main_figure.pdf"); fig.savefig(OUT / "map_main_figure.png", dpi=170)
     # (c) repair rank: share of the full update's gap kept by a rank-r truncation ------------
-    ax = axs[2]
+    fig2, ax = plt.subplots(figsize=(4.6, 3.3))
     ranks = [1, 2, 4, 8, 16, "full"]; xr = np.arange(len(ranks))
     series = [("dbp_lora", "wikitext", "DBpedia (LoRA): WikiText", COLORS["classification"], "-", "o"),
               ("agn_lora", "wikitext", "AG News (LoRA): WikiText", "#ff7f0e", "-", "o"),
@@ -115,9 +132,8 @@ def main():
     ax.axhline(1.0, color="#999", lw=0.8, ls=":")
     ax.set_xticks(xr); ax.set_xticklabels([str(r) for r in ranks]); ax.set_ylim(0, 1.12)
     ax.set_xlabel("rank kept per weight matrix"); ax.set_ylabel("share of the full update's $A-B$ gap")
-    ax.set_title("(c) Rank of the restudy update"); ax.grid(True, ls=":", alpha=0.5); ax.legend(fontsize=6.5, loc="lower right")
-    fig.tight_layout()
-    fig.savefig(OUT / "map_main_figure.pdf"); fig.savefig(OUT / "map_main_figure.png", dpi=170)
+    ax.set_title("Rank of the restudy update"); ax.grid(True, ls=":", alpha=0.5); ax.legend(fontsize=6.5, loc="lower right")
+    fig2.tight_layout(); fig2.savefig(OUT / "rank_figure.pdf"); fig2.savefig(OUT / "rank_figure.png", dpi=150)
     print("rho", X["PredRho"], X["PredRhoDose"])
 
 

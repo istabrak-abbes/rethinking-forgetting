@@ -259,6 +259,7 @@ def _dose_cell(fac_dir, rest_dir):
                         head=f["post_B"]["acquired_A"]["greedy"] - f["post_B"]["novice_B"]["greedy"],
                         d8=fr[8]["acquired_direct"] - fr[8]["novice_direct"],
                         dpk=max(fr[k]["acquired_direct"] - fr[k]["novice_direct"] for k in KS_DIRECT),
+                        d32=fr[32]["acquired_direct"] - fr[32]["novice_direct"], nq8=rr[("nq_open", 8)]["gap"],
                         cf8=rr[("wikitext", 8)]["gap"], cf32=rr[("wikitext", 32)]["gap"],
                         lp=r["k0"]["A"]["gold_logprob_mean"] - r["k0"]["B"]["gold_logprob_mean"]))
     return out
@@ -291,11 +292,12 @@ def dose_stats():
         mean = lambda k: float(np.mean([x[k] for x in c]))
         P = f"Dose{m}{DOSE_NAMES[d]}"
         ex.update({f"{P}PostA": f"{mean('A0'):.2f}", f"{P}Dir": f"{mean('d8'):.2f}", f"{P}DirPeak": f"{mean('dpk'):.2f}", f"{P}DirPeakGain": f"{mean('dpk') - mean('head'):.2f}", f"{P}Wiki": f"{mean('cf8'):.2f}",
-                   f"{P}WikiTT": f"{mean('cf32'):.2f}", f"{P}Lp": f"{mean('lp'):.1f}",
+                   f"{P}WikiTT": f"{mean('cf32'):.2f}", f"{P}DirTT": f"{mean('d32'):.2f}", f"{P}Nq": f"{mean('nq8'):.2f}",
+                   f"{P}WikiOverDirTT": f"{sum(x['cf32'] > x['d32'] for x in c)}/{len(c)}", f"{P}Lp": f"{mean('lp'):.1f}",
                    f"{P}DirGain": f"{mean('d8') - mean('head'):.2f}", f"{P}WikiGain": f"{mean('cf8') - mean('head'):.2f}",
                    f"{P}N": len(c), f"{P}Util": f"{mean('util'):.2f}", f"{P}Late": f"{mean('late'):.2f}",
                    f"{P}WikiMs": ms([x["cf8"] for x in c]), f"{P}DirPeakMs": ms([x["dpk"] for x in c])})
-        pts.append((m, d, mean("lp"), mean("cf8"), mean("d8"), mean("dpk"), mean("A0")))
+        pts.append((m, d, mean("lp"), mean("cf8"), mean("d8"), mean("dpk"), mean("A0"), mean("cf32"), mean("d32")))
         if m == "Alp" and mean("d8") >= 0.20 and mean("cf8") <= 0.10:
             two_kinds.append(d)
     ex["DoseTwoKindsMet"] = "yes" if two_kinds else "no"
@@ -530,10 +532,41 @@ def instructchat_stats():
                 g[k].append(ca - cb)
                 graw[k].append(np.mean([v for v, m in zip(row["raw_A"], a_ok) if m]) - np.mean(row["raw_B"]))
                 gall[k].append(np.mean(row["chat_A"]) - np.mean(row["chat_B"]) - (np.mean(r["k0"]["chat_A"]) - np.mean(r["k0"]["chat_B"])))
+        for k, K in ((8, "Eight"),):
+            z = [(np.array(r["k0"]["chat_A"], bool), np.array(next(q for q in r["rows"] if q["k"] == k)["chat_A"], bool)) for r in runs]
+            ex[f"Ich{P}Gained{K}"] = f"{np.mean([(b & ~a).sum() for a, b in z]):.0f}"; ex[f"Ich{P}Lost{K}"] = f"{np.mean([(a & ~b).sum() for a, b in z]):.0f}"
         ex[f"Ich{P}NA"] = f"{np.mean(nA):.0f}"
         for k, K in ((8, "Eight"), (32, "ThirtyTwo")):
             ex[f"Ich{P}ChatGap{K}"] = ms(g[k]); ex[f"Ich{P}RawGap{K}"] = ms(graw[k]); ex[f"Ich{P}ChatGain{K}"] = ms(gall[k])
             ex[f"Ich{P}ChatGap{K}Pos"] = f"{sum(v > 0 for v in g[k])}/{len(g[k])}"
+    return ex
+
+
+def panel2_controls():
+    """Second-panel controls: class labels forbidden at k=0; random update read with the chat template."""
+    ex = {}
+    for cell, P in (("dbp_lora", "Dbp"), ("agn_lora", "Agn")):
+        rs = [json.loads(f.read_text()) for f in sorted((R / "resub_review/labelmask").glob(f"{cell}_seed??.json"))]
+        if not rs:
+            continue
+        acc = lambda r, w, x, k: float(np.mean(r[w][x][k]))
+        gap = [acc(r, "k0", "A", "masked") - acc(r, "k0", "B", "masked") for r in rs]
+        ex.update({f"Lm{P}N": len(rs), f"Lm{P}Gap": ms(gap), f"Lm{P}A": f"{np.mean([acc(r, 'k0', 'A', 'masked') for r in rs]):.2f}",
+                   f"Lm{P}WikiGap": ms([acc(r, "wikitext8", "A", "plain") - acc(r, "wikitext8", "B", "plain") for r in rs]),
+                   f"Lm{P}Banned": f"{100 * np.mean([np.mean(r['k0']['A']['gold_banned']) for r in rs]):.1f}\\%"})
+        for w, W in (("k0", "Pre"), ("wikitext8", "Post")):
+            for x in "AB":
+                ex[f"Lm{P}Gold{x}{W}"] = f"{np.mean([acc(r, w, x, 'gold_lp') for r in rs]):.1f}"
+            ex[f"Lm{P}Label{W}"] = f"{np.mean([acc(r, w, 'A', 'label_lp') for r in rs]):.1f}"
+    for pair, P in (("qwen", "Qwen"), ("llama", "Llama")):
+        rand, wiki = [], []
+        for f in sorted((R / "resub_review/chatrandom").glob(f"{pair}_seed??.json")):
+            r = json.loads(f.read_text()); w = json.loads((R / "resub_review/instructchat" / f.name).read_text())
+            def g(run, row):
+                return np.mean(np.array(row["chat_A"])[~np.array(run["k0"]["chat_A"], bool)]) - np.mean(np.array(row["chat_B"])[~np.array(run["k0"]["chat_B"], bool)])
+            rand.append(float(np.mean([g(r, q) for q in r["rows"]]))); wiki.append(float(g(w, next(q for q in w["rows"] if q["k"] == 8))))
+        if rand:
+            ex.update({f"Cr{P}N": len(rand), f"Cr{P}Gap": ms(rand), f"Cr{P}Wins": f"{sum(a > b for a, b in zip(wiki, rand))}/{len(rand)}"})
     return ex
 
 
@@ -551,6 +584,26 @@ def eightb_stats():
                    f"{P}CfK": ms(c["cf8"]), f"{P}DirectPeak": ms(c["direct_peak"]), f"{P}DirectK": ms(c["direct8"]),
                    f"{P}LpZero": f"{np.mean(c['lp0']):.2f}", f"{P}Type": c["type"], f"{P}TypeGain": c["type_gain"],
                    f"{P}WikiTT": f"{np.mean([v[-1] for v in c['cf_curve']]):.2f}", f"{P}CfGain": ms(c["cf8_gain"]), f"{P}Util": f"{np.mean(c['util']):.2f}"})
+    return ex
+
+
+def failed_seed_stats(cells, forgot, sp):
+    """Final seeds whose interfering-task score is under half their setting's median: did not learn the task.
+    Primary numbers keep every seed; this is the sensitivity check without them."""
+    ex, keep, bad = {}, {}, {}
+    for p in forgot:
+        u = np.array(cells[p]["util"]); keep[p] = u >= 0.5 * np.median(u); bad[p] = int((~keep[p]).sum())
+    ex["FsN"] = sum(bad.values()); ex["FsCells"] = " ".join(p for p in forgot if bad[p])
+    v = lambda p, k: np.array(cells[p][k])[keep[p]]
+    for p in forgot:
+        if bad[p]:
+            P = "Fs" + p.capitalize()
+            ex.update({P + "Util": f"{np.array(cells[p]['util'])[~keep[p]].min():.2f}", P + "UtilMed": f"{np.median(cells[p]['util']):.2f}",
+                       P + "CfK": ms(v(p, "cf8")), P + "CfGain": ms(v(p, "cf8_gain")), P + "DirectPeak": ms(v(p, "direct_peak")),
+                       P + "DirectPeakGain": ms(v(p, "direct_peak_gain"))})
+    for key, k in (("FsRho", "cf8"), ("FsRhoGain", "cf8_gain")):
+        ex[key] = f"{sp([v(p, 'lp0').mean() for p in forgot], [v(p, k).mean() for p in forgot]):.2f}"
+    ex["PredRhoTT"] = f"{sp([np.mean(cells[p]['lp0']) for p in forgot], [np.mean([c[-1] for c in cells[p]['cf_curve']]) for p in forgot]):.2f}"
     return ex
 
 
@@ -588,17 +641,18 @@ def panel_stats(cells, dpts, forgot, sp, rk, fam):
         T.append(f"{LBL[p]} & {t} & {g('blocked access')} & {g('residual savings')} & {g('no detectable savings')} & {g('intermediate')} \\\\")
     T += ["\\bottomrule", "\\end{tabular}"]
     (OUT / "labelboot.tex").write_text("\n".join(T) + "\n")
-    # permutation p-values for the predictor (one-sided, rho >= observed)
+    # permutation p-values for the predictor (two-sided)
     lp = np.array([np.mean(cells[p]["lp0"]) for p in forgot])
     for key, k in (("PredPermP", "cf8"), ("PredPermPGain", "cf8_gain")):
         y = np.array([np.mean(cells[p][k]) for p in forgot]); obs = sp(lp, y)
         null = np.array([sp(lp, rng.permutation(y)) for _ in range(20000)])
-        ex[key] = f"{(1 + (null >= obs - 1e-12).sum()) / (1 + len(null)):.4f}"
+        ex[key] = f"{(1 + (np.abs(null) >= abs(obs) - 1e-12).sum()) / (1 + len(null)):.2g}"
     # one latent: both gaps as monotone functions of the log-prob advantage, map + dose settings
     pts = [(np.mean(cells[p]["lp0"]), np.mean(cells[p]["cf8"]), np.mean(cells[p]["direct_peak"]), fam[p]) for p in forgot]
     anchors = {("Alp", 800), ("Fdbp", 400), ("Dbp", 400)}
     FM = {"Alp": "gen", "Fdbp": "cls", "Dbp": "cls", "DbpHi": "cls"}
     pts += [(x[2], x[3], x[5], FM[x[0]]) for x in dpts if (x[0], x[1]) not in anchors]
+    clus = np.array(list(forgot) + [x[0].lower() for x in dpts if (x[0], x[1]) not in anchors])
     X = np.array([q[0] for q in pts]); fams = np.array([q[3] for q in pts])
     ex["OlN"] = len(pts)
     for key, j in (("Wiki", 1), ("Dir", 2)):
@@ -616,6 +670,10 @@ def panel_stats(cells, dpts, forgot, sp, rk, fam):
             pl = rng.permutation(lab); null.append(rr[pl == "cls"].mean() - rr[pl == "gen"].mean())
         ex[f"Ol{key}FamDiff"] = f"{diff:.2f}"
         ex[f"Ol{key}FamP"] = f"{(1 + (np.abs(null) >= abs(diff) - 1e-12).sum()) / (1 + len(null)):.3f}"
+        from itertools import combinations
+        cl = clus[np.isin(fams, ["cls", "gen"])]; U = sorted(set(cl)); n1 = len({c for c, l in zip(cl, lab) if l == "cls"})
+        ex_null = [rr[np.isin(cl, co)].mean() - rr[~np.isin(cl, co)].mean() for co in combinations(U, n1)]
+        ex[f"Ol{key}FamPClus"] = f"{np.mean(np.abs(ex_null) >= abs(diff) - 1e-12):.2g}"; ex[f"Ol{key}FamNClus"] = len(U)
         # rank-based partial correlation of family (cls=1) with the gap, controlling the log-prob advantage
         sel = np.isin(fams, ["cls", "gen"]); f1 = (fams[sel] == "cls").astype(float)
         rx, ry, rf = rk(X[sel]), rk(Y[sel]), rk(f1)
@@ -677,7 +735,7 @@ def main():
         mac("CfAucGain", f"{np.mean(c['cf_auc_gain']):.2f}"); mac("DirAucGain", f"{np.mean(c['dir_auc_gain']):.2f}")
     # cross-cell statistics (pre-registered H2) ---------------------------------
     def rk(a):  # average ranks for ties (proper Spearman)
-        a = np.asarray(a, float); order = np.argsort(a, kind="mergesort"); r = np.empty(len(a))
+        a = np.round(np.asarray(a, float), 9); order = np.argsort(a, kind="mergesort"); r = np.empty(len(a))
         r[order] = np.arange(len(a)); out = r.copy()
         for v in np.unique(a):
             idx = np.where(a == v)[0]; out[idx] = r[idx].mean()
@@ -709,7 +767,7 @@ def main():
     # say nothing about depth: excluded from pooled statistics, with the inclusive version reported as a check.
     dpts = [x for x in dpts_all if (x[0], x[1]) != ("Dbp", 3200)]
     extra.update({k + "All": v for k, v in panel_stats(cells, dpts_all, forgot, sp, rk, FAM_).items() if k.startswith("Ol")})
-    extra.update(repairrank_stats()); extra.update(second_review_stats())
+    extra.update(panel2_controls()); extra.update(failed_seed_stats(cells, forgot, sp)); extra.update(repairrank_stats()); extra.update(second_review_stats())
     # one-axis check: predictor over the 11 settings plus the eight new dose settings
     pool = [(np.mean(cells[p]["lp0"]), np.mean(cells[p]["cf8"])) for p in forgot]
     pool += [(x[2], x[3]) for x in dpts if (x[0], x[1]) not in (("Alp", 800), ("Fdbp", 400), ("Dbp", 400))]
@@ -738,7 +796,7 @@ def main():
         extra[key] = f"{sp([m_(p, 'lp0') for p in keep], [m_(p, 'cf8') for p in keep]):.2f}"; extra[key + "N"] = len(keep)
     # ordering check on gain gaps across dose: does the content-free gain reach ~0 while direct gain persists?
     _curves_table(cells)
-    summary["_dose"] = [dict(zip(("method", "steps", "lp", "cf8", "d8", "dpk", "A0"), x)) for x in dpts]
+    summary["_dose"] = [dict(zip(("method", "steps", "lp", "cf8", "d8", "dpk", "A0", "cf32", "d32"), x)) for x in dpts]
     for m in ("Alp", "Fdbp", "Dbp"):
         q = [x for x in dpts if x[0] == m]
         extra[f"Dose{m}RhoWikiDir"] = f"{sp([x[3] for x in q], [x[4] for x in q]):.2f}"
