@@ -74,7 +74,7 @@ def main():
         ax.annotate(lab + ("*" if partial else ""), (x, y), xytext=LABEL_XY[p], fontsize=7, va="center", zorder=5,
                     bbox=BOX, arrowprops=dict(arrowstyle="-", color="#888", lw=0.4, shrinkA=0, shrinkB=4))
     ax.set_xlim(-0.05, 1.0); ax.set_ylim(-0.05, 1.0)
-    ax.set_xlabel("unrelated-text restoration gap (WikiText, $k$=8)"); ax.set_ylabel("direct savings gap (peak $k\\leq$32)")
+    ax.set_xlabel("WikiText gap ($k$=8)"); ax.set_ylabel("relearning gap (peak $k\\leq$32)")
     ax.set_title("(a) Settings at near-zero or reduced access")
     ax.legend(fontsize=6.5, loc="lower right", frameon=False)
 
@@ -86,7 +86,7 @@ def main():
         x = [d["steps"] for d in q]
         ax.plot(x, [d["d32"] for d in q], color=c, ls="--", marker=mk, ms=4, mfc="white", lw=1.4)
         ax.plot(x, [d["cf32"] for d in q], color=c, ls="-", marker=mk, ms=4, lw=1.8, label=lab.replace(" dose sweep", ""))
-    ax.plot([], [], color="#555", ls="-", label="WikiText restudy"); ax.plot([], [], color="#555", ls="--", label="direct relearning")
+    ax.plot([], [], color="#555", ls="-", label="WikiText restudy"); ax.plot([], [], color="#555", ls="--", label="relearning")
     ax.set_xscale("log", base=2); ax.set_xticks([100, 200, 400, 800, 1600]); ax.set_xticklabels(["100", "200", "400", "800", "1600"])
     ax.minorticks_off(); ax.set_ylim(-0.05, 1.0)
     ax.set_xlabel("interference steps"); ax.set_ylabel("$A-B$ gap at $k$=32 (both probes)")
@@ -110,7 +110,7 @@ def main():
     ax.text(0.03, 0.95, f"Spearman $\\rho$ = {float(X['PredRho']):.2f} ({len(xs)} settings)\n"
                         f"with dose settings: {float(X['PredRhoDose']):.2f} ({len(xs) + nd})",
             transform=ax.transAxes, va="top", fontsize=8)
-    ax.set_xlabel("gold log-prob, $A-B$, before restudy (nats/token)"); ax.set_ylabel("unrelated-text restoration gap ($k$=8)")
+    ax.set_xlabel("likelihood advantage before restudy (nats/token)"); ax.set_ylabel("WikiText gap ($k$=8)")
     ax.set_title("(c) Likelihood advantage and restoration"); ax.grid(True, ls=":", alpha=0.5)
 
     fig.tight_layout()

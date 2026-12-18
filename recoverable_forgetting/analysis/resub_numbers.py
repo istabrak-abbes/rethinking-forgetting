@@ -265,9 +265,8 @@ def _dose_cell(fac_dir, rest_dir):
     return out
 
 
-def dose_stats():
-    """Dose sweep (resub_map dose_* cells plus the two anchors): one axis or two kinds?"""
-    ex, pts = {}, []
+def dose_cells():
+    """(method, steps) -> (factorial dir, restorer dir) for every dose setting, anchors included."""
     cells = {("Alp", 800): (RB / "generative/alpaca_s800_lr0.001_acqfix_full/realknow_interaction",
                             RB / "restorers_alpaca_s800_lr0.001_acqfix_full"),
              ("Fdbp", 400): (MAP / "llama3b_full_dbpedia/full/realknow_interaction",
@@ -284,8 +283,14 @@ def dose_stats():
     # at k=256), so those cells say nothing about forgetting depth. See the results notes, 2026-12-15.
     for d in ():
         cells[("DbpHi", d)] = (MAP / f"dose_dbphi_s{d}/full/realknow_interaction", MAP / f"dose_dbphi_s{d}/restorers")
+    return cells
+
+
+def dose_stats():
+    """Dose sweep (resub_map dose_* cells plus the two anchors): one axis or two kinds?"""
+    ex, pts = {}, []
     two_kinds = []
-    for (m, d), (fd, rd) in sorted(cells.items()):
+    for (m, d), (fd, rd) in sorted(dose_cells().items()):
         c = _dose_cell(fd, rd)
         if not c:
             continue
@@ -333,26 +338,245 @@ def repairrank_stats():
     return ex
 
 
-CURVE_ROWS = [("dbp", "DBpedia, LoRA"), ("agn", "AG News, LoRA"), ("qdbp", "DBpedia, LoRA (Qwen)"),
-              ("fdbp", "DBpedia, full"), ("gsm", "GSM8K, LoRA"), ("alp", "Alpaca, LoRA"), ("falp", "Alpaca, full"),
-              ("qalp", "Alpaca, LoRA (Qwen)$^\\ast$"), ("cpt", "Cont.\\ pretraining, LoRA"), ("mbpp", "MBPP+, LoRA"),
-              ("dpo", "DPO, LoRA$^\\ast$")]
+# row order and names shared by every table over the map settings (None: rule before the partial settings)
+CURVE_ROWS = [("agn", "AG News, LoRA"), ("dbp", "DBpedia, LoRA"), ("qdbp", "DBpedia, LoRA (Qwen)"),
+              ("cpt", "Cont.\\ pretraining, LoRA"), ("fdbp", "DBpedia, full FT"), ("alp", "Alpaca, LoRA"),
+              ("falp", "Alpaca, full FT"), ("mbpp", "MBPP+ code, LoRA"), None, ("dpo", "DPO, LoRA$^\\ast$"),
+              ("gsm", "GSM8K, LoRA$^\\ast$"), ("qalp", "Alpaca, LoRA (Qwen)$^\\ast$")]
+
+
+def replay_stats():
+    """Same checkpoint and same restudy recipe, rerun in a later job: how much do k=32 results move?
+    (The full-FT repairrank runs restudy through a fresh LoRA adapter, so they are not replays.)"""
+    ex, cells = {}, dose_cells()
+    def orig(key, s):
+        fd, rd = cells[key]
+        f = json.loads(next(Path(fd).glob(f"*seed{s}.json")).read_text()); r = json.loads((Path(rd) / f"seed{s}.json").read_text())
+        return (next(q["gap"] for q in r["restudy"] if q["arm"] == "wikitext" and q["k"] == 32),
+                next(q["acquired_direct"] for q in f["restudy"] if q["k"] == 32))
+    for name, key, pat, get in (
+            ("Dbp", ("Dbp", 400), "mechanism/dbp_lora", lambda q, a: q["arm"] == a and q["k"] == 32),
+            ("Alp", ("Alp", 800), "repairrank/alp_lora", lambda q, a: q["arm"] == a and q["rank"] == "full")):
+        O, N = [], []
+        for f in sorted((R / "resub_review").glob(f"{pat}_seed??.json")):
+            d = json.loads(f.read_text()); w = next(q for q in d["rows"] if get(q, "wikitext")); a = next(q for q in d["rows"] if get(q, "direct_A"))
+            O.append(orig(key, f.stem[-2:])); N.append((w["A"] - w["B"], a["A"]))
+        O, N = np.array(O), np.array(N)
+        for j, K in ((0, "Wiki"), (1, "DirA")):
+            ex[f"Rp{name}{K}O"], ex[f"Rp{name}{K}N"] = f"{O[:, j].mean():.2f}", f"{N[:, j].mean():.2f}"
+            ex[f"Rp{name}{K}Max"] = f"{np.abs(O - N)[:, j].max():.2f}"
+    return ex
+
+
+# ------------------------------------------------------------------ external reviews (2026-12-17/18)
+RV = R / "resub_revision"
+UTIL_ROWS = [("dbp", "LoRA DBpedia"), ("agn", "LoRA AG News"), ("qdbp", "Qwen DBpedia"), ("fdbp", "Full-FT DBpedia"), None,
+             ("alp", "LoRA Alpaca"), ("falp", "Full-FT Alpaca"), ("cpt", "Continued pretraining"), ("mbpp", "MBPP+ code"), None,
+             ("qalp", "Qwen Alpaca"), ("gsm", "GSM8K"), ("dpo", "DPO")]
+UTIL_KEY = {"heldout_acc": "accuracy", "heldout_loglik": "log-lik.", "tests_passed": "tests passed", "pref_acc": "pref.\\ acc."}
+NAMEU = {"dbp": "Dbp", "agn": "Agn", "qdbp": "Qdbp", "fdbp": "Fdbp", "alp": "Alp", "falp": "Falp", "cpt": "Cpt",
+         "mbpp": "Mbpp", "qalp": "Qalp", "gsm": "Gsm", "dpo": "Dpo"}
+
+
+def _util_runs(cell):
+    return [json.loads(f.read_text()) for f in sorted((RV / "util").glob(f"{cell}_seed??.json"))]
+
+
+def _util_key(r):
+    p = r["post"]
+    return "tests_passed" if "tests_passed" in p else "pref_acc" if "pref_acc" in p else "heldout_acc" if "heldout_acc" in p else "heldout_loglik"
+
+
+def util_stats():
+    ex, T = {}, ["\\begin{tabular}{lllcccc}", "\\toprule",
+                 " & & & \\multicolumn{2}{c}{Held-out task} & & WikiText \\\\", "\\cmidrule(lr){4-5}",
+                 "Setting & Group & Measure & base & after & better & log-lik.\\ after \\\\", "\\midrule"]
+    npass = 0; nset = 0
+    for row in UTIL_ROWS:
+        if row is None:
+            T.append("\\midrule"); continue
+        c, name = row; R_ = _util_runs(c)
+        if not R_:
+            continue
+        k = _util_key(R_[0]); b = np.array([r["base"][k] for r in R_]); a = np.array([r["post"][k] for r in R_])
+        ok = np.isfinite(a) & np.isfinite(b); better = int((a[ok] > b[ok]).sum()); n = int(ok.sum())
+        w = np.array([r["post"]["wikitext_loglik"] for r in R_]); wb = np.array([r["base"]["wikitext_loglik"] for r in R_])
+        passed = better >= (4 if n >= 5 else n); npass += passed; nset += 1
+        grp = "classification" if c in ("dbp", "agn", "qdbp", "fdbp") else "severe generative" if c in ("alp", "falp", "cpt", "mbpp") else "partial"
+        T.append(f"{name} & {grp} & {UTIL_KEY[k]} & ${b[ok].mean():.2f}$ & ${a[ok].mean():.2f}$ & {better}/{n} & ${w.mean():.1f}$ \\\\")
+        N = NAMEU[c]
+        ex[f"Ut{N}Base"], ex[f"Ut{N}Post"], ex[f"Ut{N}Better"] = f"{b[ok].mean():.2f}", f"{a[ok].mean():.2f}", f"{better}/{n}"
+    T += ["\\bottomrule", "\\end{tabular}"]
+    (OUT / "utiltab.tex").write_text("\n".join(T) + "\n")
+    allw = [r["base"]["wikitext_loglik"] for c, _ in [x for x in UTIL_ROWS if x] for r in _util_runs(c) if c not in ("qdbp", "qalp")]
+    ex["UtWikiBaseLlama"] = f"{np.mean(allw):.1f}"
+    ex["UtNPass"], ex["UtNSet"] = npass, nset
+    return ex
+
+
+def mech2_stats():
+    R_ = [json.loads(f.read_text()) for f in sorted((RV / "mech").glob("dbp_lora_seed??.json"))]
+    if not R_:
+        return {}
+    q = lambda r, arm, k: next(x for x in r["rows"] if x["arm"] == arm and x["k"] == k)
+    ex = {"MtN": len(R_)}
+    for k, K in ((8, "Eight"), (32, "ThirtyTwo")):
+        W = [q(r, "wikitext", k) for r in R_]
+        ex[f"MtCos{K}"] = f"{np.mean([x['cos_vs_minus_interference'] for x in W]):.2f}"
+        ex[f"MtCosTot{K}"] = f"{np.mean([x['cos_vs_minus_total'] for x in W]):.2f}"
+        ex[f"MtGap{K}"] = f"{np.mean([x['A'] - x['B'] for x in W]):.2f}"
+        ex[f"MtWithout{K}"] = f"{np.mean([x['without_reversal_component']['A'] - x['without_reversal_component']['B'] for x in W]):.2f}"
+        ex[f"MtEqRev{K}"] = f"{np.mean([x['equal_norm_reversal']['A'] - x['equal_norm_reversal']['B'] for x in W]):.2f}"
+    ex["MtCosLo"] = f"{min(q(r, 'wikitext', 8)['cos_vs_minus_interference'] for r in R_):.2f}"
+    ex["MtCosHi"] = f"{max(q(r, 'wikitext', 8)['cos_vs_minus_interference'] for r in R_):.2f}"
+    ex["MtCosAcqInt"] = f"{np.mean([r['norms']['cos_acq_interference'] for r in R_]):.2f}"
+    return ex
+
+
+def fict2_stats():
+    ex = {}
+    R_ = [json.loads(f.read_text()) for f in sorted((RV / "fict").glob("dbp_lora_seed??.json"))]
+    if not R_:
+        return ex
+    q = lambda r, arm, k: next(x for x in r["rows"] if x["arm"] == arm and x["k"] == k)
+    ex["FtN"] = len(R_); ex["FtPostA"] = f"{np.mean([r['postA']['A'] for r in R_]):.2f}"
+    for arm, A_ in (("wikitext", "Wiki"), ("yelp", "Yelp"), ("news", "News"), ("direct", "Dir")):
+        for k, K in ((8, "Eight"), (32, "ThirtyTwo")):
+            Q = [q(r, arm, k) for r in R_]
+            ex[f"Ft{A_}{K}"] = ms([x["A"] - x["B"] for x in Q]); ex[f"Ft{A_}{K}Eu"] = ms([x["A"] - x["Eu"] for x in Q])
+            ex[f"Ft{A_}{K}Pos"] = f"{sum(x['A'] - x['B'] > 0 for x in Q)}/{len(Q)}"
+    for c, C in (("alp_lora", "Alp"), ("fdbp_full", "Fdbp")):
+        S_ = [json.loads(f.read_text()) for f in sorted((RV / "fict").glob(f"{c}_seed??.json"))]
+        if S_:
+            ex[f"Ft{C}Util"] = f"{np.median([r['util'] for r in S_]):.2f}"
+            ex[f"Ft{C}DirA"] = f"{max(np.mean([q(r, 'direct', 32)[x] for r in S_]) for x in 'AB'):.2f}"
+    return ex
+
+
+def gentle_stats():
+    """LoRA Alpaca at the standard LR (3e-4), plus held-out function along the dose sweeps."""
+    ex = {}
+    for st, K in ((1600, "Sixteen"), (3200, "ThirtyTwo")):
+        c = _dose_cell(MAP / f"alp_gentle_s{st}/full/realknow_interaction", MAP / f"alp_gentle_s{st}/restorers")
+        if not c:
+            continue
+        g = lambda k: [x[k] - x["head"] for x in c]
+        ex[f"Ge{K}N"] = len(c); ex[f"Ge{K}AZero"] = f"{np.mean([x['A0'] for x in c]):.2f}"
+        ex[f"Ge{K}WikiGain"] = ms(g("cf8")); ex[f"Ge{K}NqGain"] = ms(g("nq8"))
+        ex[f"Ge{K}DirPeakGain"] = ms(g("dpk")); ex[f"Ge{K}DirPeakGainPos"] = f"{sum(v > 0 for v in g('dpk'))}/{len(c)}"
+        ex[f"Ge{K}Label"] = _label(np.mean(g("cf8")), np.mean(g("dpk")), sum(v > 0 for v in g("dpk")), len(c))
+        U = _util_runs(f"alp_gentle_s{st}")
+        if U:
+            b = np.array([r["base"]["heldout_loglik"] for r in U]); a = np.array([r["post"]["heldout_loglik"] for r in U])
+            ex[f"Ge{K}UtBase"], ex[f"Ge{K}UtPost"], ex[f"Ge{K}UtBetter"] = f"{b.mean():.2f}", f"{a.mean():.2f}", f"{int((a > b).sum())}/{len(U)}"
+    for name, cells in (("Alp", ["dose_alp_s100", "dose_alp_s200", "dose_alp_s400", "alp", "dose_alp_s1600"]),
+                        ("Fdbp", ["dose_fdbp_s100", "dose_fdbp_s200", "fdbp", "dose_fdbp_s800", "dose_fdbp_s1600"]),
+                        ("Dbp", ["dbp", "dose_dbp_s800", "dose_dbp_s1600", "dose_dbp_s3200"])):
+        out = []
+        for c in cells:
+            U = _util_runs(c)
+            if U:
+                k = _util_key(U[0]); out.append(int(sum(r["post"][k] > r["base"][k] for r in U)))
+        ex[f"UtDose{name}"] = "/".join(str(v) for v in out)
+    return ex
+
+
+def pretrained_stats():
+    B_ = R / "resub_pretrained"; ex = {}
+    for t, T_ in (("dbpedia", "Dbp"), ("alpaca", "Alp")):
+        doses = sorted(int(p.name.split("_s")[1]) for p in B_.glob(f"{t}_s*") if p.is_dir())
+        D = {}
+        for d in doses:
+            for f in sorted((B_ / f"{t}_s{d}").glob("seed??.json")):
+                r = json.loads(f.read_text()); g = lambda a, k: next(x["gap"] for x in r["restudy"] if x["arm"] == a and x["k"] == k)
+                D[(d, r["seed"])] = dict(w=g("wikitext", 32), d=g("direct", 32), late=r["late_A256"], util=r["util"])
+        seeds = sorted({s for _, s in D})
+        ok = [d for d in doses if np.mean([D[(d, s)]["late"] for s in seeds]) >= 0.5 and np.mean([D[(d, s)]["d"] for s in seeds]) >= 0.10]
+        lo, hi = doses[0], max(ok); wins = 0
+        for s in seeds:
+            a, b = D[(lo, s)], D[(hi, s)]
+            fw = 1 - b["w"] / a["w"] if a["w"] > 0 else np.nan; fd = 1 - b["d"] / a["d"] if a["d"] > 0 else np.nan
+            wins += bool(fw > fd)
+        ex[f"Pt{T_}Lo"], ex[f"Pt{T_}Hi"], ex[f"Pt{T_}Wins"] = lo, hi, f"{wins}/{len(seeds)}"
+        for d, K in ((lo, "Lo"), (hi, "Hi")):
+            ex[f"Pt{T_}Wiki{K}"] = f"{np.mean([D[(d, s)]['w'] for s in seeds]):.2f}"
+            ex[f"Pt{T_}Dir{K}"] = f"{np.mean([D[(d, s)]['d'] for s in seeds]):.2f}"
+    return ex
+
+
+def _z(v, d=2):
+    """Table number: true minus sign, no negative zero, exact-looking zeros in grey so that effects stand out."""
+    x = f"{v:.{d}f}"
+    if float(x) == 0:
+        return r"\zero{" + x.lstrip("-") + "}"
+    return f"${x}$"
+
+
+MAP_ROWS = [("agn", "AG News", "LoRA"), ("dbp", "DBpedia", "LoRA"), ("qdbp", "DBpedia", "LoRA"), None,
+            ("cpt", "Cont.\\ pretraining", "LoRA"), ("fdbp", "DBpedia", "full FT"), ("alp", "Alpaca", "LoRA"),
+            ("falp", "Alpaca", "full FT"), None, ("mbpp", "MBPP+ code", "LoRA")]
+PARTIAL_ROWS = [("dpo", "DPO", "LoRA"), ("gsm", "GSM8K", "LoRA"), ("qalp", "Alpaca", "LoRA")]
+
+
+def _map_table(cells):
+    """Table 1. Bold marks gaps that reach the label thresholds; partial settings show gain gaps."""
+    def cell(v, thr=None, d=2):
+        m, sd = np.mean(v), np.std(v, ddof=1)
+        x = f"{m:.{d}f}"; x = x.replace("-", "") if float(x) == 0 else x
+        return f"$\\mathbf{{{x}}} \\pm {sd:.{d}f}$" if thr is not None and m >= thr else f"${x} \\pm {sd:.{d}f}$"
+
+    def row(r, g="", note=""):
+        p, name, tun = r; c = cells[p]
+        return (f"{name} & {'Qwen3-4B' if p.startswith('q') else 'Llama-3.2-3B'} & {tun} & ${np.mean(c['postB']):.2f}$ & "
+                f"{cell(c['cf8' + g], 0.30)} & {cell(c['direct8' + g])} & {cell(c['direct_peak' + g], 0.10)} & "
+                f"{cell(c['lp0'], d=1)} & {c['type' + g]}{note} \\\\")
+    sub = lambda x: rf"\multicolumn{{9}}{{@{{}}l}}{{\textit{{{x}}}}} \\"
+    L = [r"\begin{tabular}{@{}lllccccc@{\hspace{10pt}}l@{}}", r"\toprule",
+         r" & & & Access & \wikihead{WikiText gap} & \multicolumn{2}{c}{\relhead{Relearning gap}} & Likelihood & \\",
+         r"\cmidrule(lr){5-5}\cmidrule(lr){6-7}",
+         r"Interference & Model & Tuning & left, $A_0$ & $k{=}8$ & $k{=}8$ & peak, $k\le32$ & adv.\ (nats) & Label \\", r"\midrule",
+         sub("Near-zero access")]
+    for r in MAP_ROWS:
+        L.append(r"\addlinespace[2pt]" if r is None else row(r, note=r"$^\ddagger$" if r[0] == "fdbp" else ""))
+    L += [r"\midrule", sub("Partial forgetting: gain gaps, with the surviving access $A_0-B_0$ subtracted")]
+    L += [row(r, "_gain") for r in PARTIAL_ROWS]
+    g = cells["grpo"]
+    L += [r"\midrule", f"GRPO$^\\dagger$ & Llama-3.2-3B & LoRA & ${np.mean(g['postB']):.2f}$ & --- & --- & --- & {cell(g['lp0'], d=1)} & uninformative \\\\",
+          r"\bottomrule", r"\end{tabular}"]
+    (OUT / "tabmap.tex").write_text("\n".join(L) + "\n")
+
+
+def _dose_table(dpts):
+    """Table 2. Columns are grouped by restudy budget: the claim compares the two probes at equal k."""
+    L = [r"\begin{tabular}{@{}rccccccc@{}}", r"\toprule",
+         r" & & \multicolumn{2}{c}{$k{=}8$} & \multicolumn{2}{c}{$k{=}32$} & & \\", r"\cmidrule(lr){3-4}\cmidrule(lr){5-6}",
+         r"Steps & $A_0$ & \wikihead{Wiki} & \relhead{Relearn} & \wikihead{Wiki} & \relhead{Relearn} & \relhead{Peak} & LA \\"]
+    for m, name in (("Alp", "Alpaca instruction tuning, LoRA"), ("Fdbp", "DBpedia classification, full fine-tuning"),
+                    ("Dbp", "DBpedia classification, LoRA")):
+        L += [r"\midrule", rf"\multicolumn{{8}}{{@{{}}l}}{{\textit{{{name}}}}} \\"]
+        for (_, d, lp, cf8, d8, dpk, a0, cf32, d32) in sorted(x for x in dpts if x[0] == m):
+            L.append(" & ".join([f"{d}" + (r"\rlap{$^\S$}" if (m, d) == ("Dbp", 3200) else "")]
+                                + [_z(v) for v in (a0, cf8, d8, cf32, d32, dpk)] + [f"${lp:.1f}$"]) + r" \\")
+    L += [r"\bottomrule", r"\end{tabular}"]
+    (OUT / "tabdose.tex").write_text("\n".join(L) + "\n")
 
 
 def _curves_table(cells):
     """Appendix table: full restoration curves (WikiText and direct), AUC and gain-adjusted AUC."""
-    L = [r"\begin{tabular}{l" + "c" * 5 + "c|" + "c" * 5 + "c}", r"\toprule",
-         r" & \multicolumn{6}{c|}{Unrelated text (WikiText)} & \multicolumn{6}{c}{Direct relearning} \\",
-         r"Setting & " + " & ".join(f"$k{{=}}{k}$" for k in KS_DIRECT) + r" & AUC (gain) & "
-         + " & ".join(f"{k}" for k in KS_DIRECT) + r" & AUC (gain) \\", r"\midrule"]
-    for p, lab in CURVE_ROWS:
-        c = cells.get(p)
+    L = [r"\begin{tabular}{@{}l" + "c" * 7 + r"@{\hspace{14pt}}" + "c" * 7 + "@{}}", r"\toprule",
+         r" & \multicolumn{7}{c}{\wikihead{WikiText gap at $k$}} & \multicolumn{7}{c}{\relhead{Relearning gap at $k$}} \\", r"\cmidrule(lr){2-8}\cmidrule(lr){9-15}",
+         r"Setting & " + " & ".join(f"{k}" for k in KS_DIRECT) + r" & AUC & gain & "
+         + " & ".join(f"{k}" for k in KS_DIRECT) + r" & AUC & gain \\", r"\midrule"]
+    for row in CURVE_ROWS:
+        if row is None:
+            L.append(r"\midrule"); continue
+        p, lab = row; c = cells.get(p)
         if c is None:
             continue
         cf = np.mean(c["cf_curve"], 0); dr = np.mean(c["dir_curve"], 0)
-        f = lambda v: f"{v:.2f}".replace("-0.00", "0.00")
-        L.append(lab + " & " + " & ".join(f(v) for v in cf) + f" & {f(np.mean(c['cf_auc']))} ({f(np.mean(c['cf_auc_gain']))}) & "
-                 + " & ".join(f(v) for v in dr) + f" & {f(np.mean(c['dir_auc']))} ({f(np.mean(c['dir_auc_gain']))}) \\\\")
+        f = _z
+        L.append(lab + " & " + " & ".join(f(v) for v in cf) + f" & {f(np.mean(c['cf_auc']))} & {f(np.mean(c['cf_auc_gain']))} & "
+                 + " & ".join(f(v) for v in dr) + f" & {f(np.mean(c['dir_auc']))} & {f(np.mean(c['dir_auc_gain']))} \\\\")
     L += [r"\bottomrule", r"\end{tabular}"]
     (OUT / "curves.tex").write_text("\n".join(L) + "\n")
 
@@ -392,7 +616,9 @@ def second_review_stats():
             ex[f"Tf{P}{D_}"] = f"{np.mean([next(x['A'] - x['B'] for x in r['rows'] if x['donor'] == d) for r in R_]):.2f}"
         ex[f"Tf{P}N"] = len(R_)
     rows = []
-    for cell, lab in (("dbp_lora", "DBpedia, LoRA"), ("alp_lora", "Alpaca, LoRA"), ("fdbp_full", "DBpedia, full")):
+    for cell, lab in (("dbp_lora", "DBpedia, LoRA"), ("alp_lora", "Alpaca, LoRA"), ("fdbp_full", "DBpedia, full FT")):
+        if rows:
+            rows.append(r"\addlinespace")
         for lr, lrl in ((0.0001, "$10^{-4}$"), (0.001, "$10^{-3}$")):
             R_ = L(f"lrsens/{cell}_lr{lr:g}_seed*.json")
             if not R_:
@@ -405,12 +631,12 @@ def second_review_stats():
             for k, K in ((8, "Eight"), (32, "ThirtyTwo"), (64, "SixtyFour")):
                 ex[f"Ls{P}Wiki{K}"] = f"{w(k):.2f}"; ex[f"Ls{P}Dir{K}"] = f"{d(k):.2f}"
             ex[f"Ls{P}AdirSixtyFour"] = f"{a64:.2f}"
-            f2 = lambda v: f"{v:.2f}".replace("-0.00", "0.00")
+            f2 = _z
             rows.append(f"{lab} & {lrl} & {f2(w(8))} & {f2(w(32))} & {f2(w(64))} & {f2(d(8))} & {f2(d(32))} & {f2(d(64))} & {f2(a64)} \\\\")
     if rows:
         T = [r"\begin{tabular}{llccccccc}", r"\toprule",
-             r" & & \multicolumn{3}{c}{Unrelated text (WikiText)} & \multicolumn{3}{c}{Direct relearning} & \\",
-             r"Setting & lr & $k{=}8$ & 32 & 64 & $k{=}8$ & 32 & 64 & $A$, direct, 64 \\", r"\midrule"] + rows + [r"\bottomrule", r"\end{tabular}"]
+             r" & & \multicolumn{3}{c}{\wikihead{WikiText gap at $k$}} & \multicolumn{3}{c}{\relhead{Relearning gap at $k$}} & Access on $A$ \\", r"\cmidrule(lr){3-5}\cmidrule(lr){6-8}",
+             r"Setting & Learning rate & 8 & 32 & 64 & 8 & 32 & 64 & at $k{=}64$ \\", r"\midrule"] + rows + [r"\bottomrule", r"\end{tabular}"]
         (OUT / "lrsens.tex").write_text("\n".join(T) + "\n")
     return ex
 
@@ -631,14 +857,15 @@ def panel_stats(cells, dpts, forgot, sp, rk, fam):
         rows.append((p, typ + (" (gain)" if part else ""), pr, {l: float(np.mean([x == l for x in labs])) for l in set(labs)}))
     ex["LbMin"] = f"{min(r[2] for r in rows):.2f}"
     ex["LbNBelowNinety"] = sum(r[2] < 0.90 for r in rows)
-    T = ["\\begin{tabular}{llrrrr}", "\\toprule",
-         "Setting & Label & blocked & residual & none & interm. \\\\", "\\midrule"]
-    LBL = {"dbp": "DBpedia, LoRA", "agn": "AG News, LoRA", "qdbp": "DBpedia, LoRA (Qwen)", "fdbp": "DBpedia, full",
-           "gsm": "GSM8K, LoRA", "alp": "Alpaca, LoRA", "falp": "Alpaca, full", "qalp": "Alpaca, LoRA (Qwen)",
-           "cpt": "Cont. pretraining", "mbpp": "MBPP+, LoRA", "dpo": "DPO"}
-    for p, t, pr, d in rows:
-        g = lambda l: f"{d.get(l, 0.0):.2f}"
-        T.append(f"{LBL[p]} & {t} & {g('blocked access')} & {g('residual savings')} & {g('no detectable savings')} & {g('intermediate')} \\\\")
+    T = ["\\begin{tabular}{llcccc}", "\\toprule", " & & \\multicolumn{4}{c}{Share of resamples labelled} \\\\", "\\cmidrule(lr){3-6}",
+         "Setting & Reported label & blocked & residual & none & intermediate \\\\", "\\midrule"]
+    byp = {r[0]: r for r in rows}
+    for row in CURVE_ROWS:
+        if row is None:
+            T.append("\\midrule"); continue
+        _, typ_, pr, d = byp[row[0]]
+        g = lambda l: (f"\\textbf{{{d.get(l, 0.0):.2f}}}" if typ_.startswith(l) else _z(d.get(l, 0.0)))
+        T.append(f"{row[1]} & {typ_.replace(' (gain)', '')} & {g('blocked access')} & {g('residual savings')} & {g('no detectable savings')} & {g('intermediate')} \\\\")
     T += ["\\bottomrule", "\\end{tabular}"]
     (OUT / "labelboot.tex").write_text("\n".join(T) + "\n")
     # permutation p-values for the predictor (two-sided)
@@ -655,6 +882,13 @@ def panel_stats(cells, dpts, forgot, sp, rk, fam):
     clus = np.array(list(forgot) + [x[0].lower() for x in dpts if (x[0], x[1]) not in anchors])
     X = np.array([q[0] for q in pts]); fams = np.array([q[3] for q in pts])
     ex["OlN"] = len(pts)
+    ex["PredRhoNoDbp"] = f"{sp(X[clus != 'dbp'], np.array([q[1] for q in pts])[clus != 'dbp']):.2f}"
+    ex["PredRhoNoDbpN"] = int((clus != "dbp").sum())
+    # held-out task FAMILIES (classification / generative / preference), not single doses
+    for key, j in (("Wiki", 1), ("Dir", 2)):
+        Y = np.array([q[j] for q in pts])
+        ph = np.array([_pava(X[fams != f], Y[fams != f])(x) for x, f in zip(X, fams)])
+        ex[f"OlHoFam{key}RTwo"] = f"{1 - ((Y - ph) ** 2).sum() / ((Y - Y.mean()) ** 2).sum():.2f}"
     for key, j in (("Wiki", 1), ("Dir", 2)):
         Y = np.array([q[j] for q in pts]); pred = np.empty(len(Y))
         for i in range(len(Y)):
@@ -767,7 +1001,7 @@ def main():
     # say nothing about depth: excluded from pooled statistics, with the inclusive version reported as a check.
     dpts = [x for x in dpts_all if (x[0], x[1]) != ("Dbp", 3200)]
     extra.update({k + "All": v for k, v in panel_stats(cells, dpts_all, forgot, sp, rk, FAM_).items() if k.startswith("Ol")})
-    extra.update(panel2_controls()); extra.update(failed_seed_stats(cells, forgot, sp)); extra.update(repairrank_stats()); extra.update(second_review_stats())
+    extra.update(panel2_controls()); extra.update(failed_seed_stats(cells, forgot, sp)); extra.update(repairrank_stats()); extra.update(replay_stats()); extra.update(util_stats()); extra.update(mech2_stats()); extra.update(fict2_stats()); extra.update(pretrained_stats()); extra.update(gentle_stats()); extra.update(second_review_stats())
     # one-axis check: predictor over the 11 settings plus the eight new dose settings
     pool = [(np.mean(cells[p]["lp0"]), np.mean(cells[p]["cf8"])) for p in forgot]
     pool += [(x[2], x[3]) for x in dpts if (x[0], x[1]) not in (("Alp", 800), ("Fdbp", 400), ("Dbp", 400))]
@@ -795,7 +1029,7 @@ def main():
         keep = [p for p in F if FAM[p] == fam]
         extra[key] = f"{sp([m_(p, 'lp0') for p in keep], [m_(p, 'cf8') for p in keep]):.2f}"; extra[key + "N"] = len(keep)
     # ordering check on gain gaps across dose: does the content-free gain reach ~0 while direct gain persists?
-    _curves_table(cells)
+    _curves_table(cells); _map_table(cells); _dose_table(dpts_all)
     summary["_dose"] = [dict(zip(("method", "steps", "lp", "cf8", "d8", "dpk", "A0", "cf32", "d32"), x)) for x in dpts]
     for m in ("Alp", "Fdbp", "Dbp"):
         q = [x for x in dpts if x[0] == m]

@@ -172,6 +172,9 @@ for _st in (800, 1600, 3200):
 for _st in (100, 200, 400, 800, 1600):
     CELLS[f"dose_dbphi_s{_st}"] = dict(base=LLAMA, task="dbpedia", method="sft",
                                         grid=_grid([1e-3], [_st]), labels=DBPEDIA_LABELS, dose=True)
+# External reviews (2026-12-17): gentler LoRA instruction tuning at the standard learning rate, fixed, not gated.
+for _st in (1600, 3200):
+    CELLS[f"alp_gentle_s{_st}"] = dict(base=LLAMA, task="alpaca", method="sft", grid=_grid([3e-4], [_st]), dose=True)
 # 8B rows: the 3B map recipes transferred unchanged (fixed, not re-gated).
 CELLS["llama8b_lora_dbpedia"] = dict(base=LLAMA, model="meta-llama/Llama-3.1-8B", task="dbpedia", method="sft",
                                      grid=_grid([3e-4], [400]), labels=DBPEDIA_LABELS, dose=True)
